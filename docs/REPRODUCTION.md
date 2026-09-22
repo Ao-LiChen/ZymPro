@@ -31,9 +31,11 @@ data-loader workers. This avoids a second traversal of the large pair-feature
 cache; it leaves the split, batch size and beam search unchanged. Put the cache
 on fast local storage when available.
 
-The two pretrained encoders are supplied separately, while the standard recipes
-consume frozen cached encoder outputs. Thus the standard task environment does
-not require optional encoder-preprocessing packages.
+The compact bundle contains the two pretrained encoders and the fixed features
+for both downstream test sets. Evaluation uses the standard task environment.
+Before training, run `code/prepare_reactant_features.py` to generate missing
+Uni-Mol2 outputs from the supplied conformers and graph inputs. Task-specific
+UniZyme outputs and energy/path supervision are already included.
 
 ## Checkpoint checks
 
@@ -47,5 +49,5 @@ Small package tests can be run without downloading the assets:
 python -m unittest discover -s tests -v
 ```
 
-The asset ZIPs contain model weights and losslessly compressed data. Extract
-the independent archives into the repository root; see [data layout](../data/README.md).
+The compact ZIP contains model weights, losslessly compressed test features and
+training inputs. Extract it into the repository root; see [data layout](../data/README.md).

@@ -19,6 +19,7 @@ code/
   train_product.py         # Product SMILES pretraining / fine-tuning
   evaluate_ranking.py      # All compatibility-table metrics
   evaluate_product.py      # Canonical Top-1 / Top-3 / Top-5 exact match
+  prepare_reactant_features.py  # Uni-Mol2 feature preparation for training
   zympro/                 # Models, data loaders, training and encoder code
 configs/                  # Fixed task configurations and SMILES vocabulary
 data/                     # Extract the separately distributed data here
@@ -50,23 +51,24 @@ All commands below run from the repository root.
 
 ## Data and pretrained weights
 
-The release ZIPs contain the UniZyme enzyme encoder, Uni-Mol2 84M reactant
+The compact release ZIP contains the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
 encoder, TS generator, compatibility scorer, product decoder and its pretraining
-initializer. They also contain the fixed splits, EC-stratified negative candidates,
-training reaction paths, cached encoder features and generated TS guidance.
+initializer. It also contains the fixed splits, EC-stratified negative candidates,
+training reaction paths and energies, task-specific enzyme features, generated TS
+guidance, and the fixed reactant features needed by both downstream test sets.
 
 **Asset download links will be added after the separate files are uploaded.**
 The repository itself does not contain the binary assets. Extract the required
-ZIPs into this directory. Each file is an independent ordinary ZIP, including
-those with numbered names; extract them all rather than concatenating them.
+ZIP into this directory. The download is a standard ZIP64 archive.
 See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
 
-The bundle contains **18 ZIPs, 118.97 GB total**, including a **0.84 GB checkpoint
-ZIP**. File sizes and contents are listed in the [asset manifest](docs/assets.json).
+The compact bundle is **one ZIP, 42.60 GB**, including all seven checkpoints.
+The exact size and contents are listed in the [asset manifest](docs/assets.json).
 
-The cache uses shared, losslessly compressed NPZ objects instead of repeating
-the same reactant tensors for every reaction record. The numerical values, dtypes,
-atom ordering and task splits are retained.
+Repeated reactants share one compressed NPZ object. Test features retain their
+numerical values, dtypes and atom ordering. Training reactant features are
+prepared from the supplied conformers and graphs using the Uni-Mol2 checkpoint;
+the full training output cache is generated locally instead of downloaded.
 
 ## Evaluate the released models
 
@@ -114,6 +116,21 @@ python code/summarize_product.py --prediction-dir outputs/product_test
 ```
 
 ## Training
+
+Prepare the missing reactant features once before training. This runs the frozen
+Uni-Mol2 encoder and reuses features already present in the test cache:
+
+```bash
+pip install --no-build-isolation -r requirements-encoders.txt
+python code/prepare_reactant_features.py --device cuda:0
+# Prepare only one task, or inspect the workload without running the encoder:
+python code/prepare_reactant_features.py --task ts --dry-run
+```
+
+Feature generation is resumable and shares identical reactants across tasks.
+The generated cache needs additional local disk space; the download size excludes
+these locally generated training features. Both downstream evaluation commands
+above work directly after extracting the compact bundle.
 
 ### 1. Transition-state generator
 

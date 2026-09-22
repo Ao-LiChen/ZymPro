@@ -1,20 +1,23 @@
 # Data and checkpoints
 
-Download the separately distributed ZymPro asset ZIPs and extract **all required
-parts into the repository root**. Each archive is an ordinary independent ZIP;
-no `.z01` concatenation is needed. Numerical arrays retain their original dtypes.
+Download `zympro-assets-compact.zip` and extract it **into the repository root**.
+This is a standard ZIP64 archive. Both downstream test sets have their required
+features included, with their original numerical values and dtypes.
 
-| Archive group | Required for |
+| Included content | Used by |
 | --- | --- |
 | `checkpoints` | Released models and downstream training initializers |
-| `core-data` + all `reactant-features` parts | TS, ranking and product tasks |
-| All `ranking-features` parts | Compatibility ranking |
+| Records, splits, structures, energies and reaction paths | TS, ranking and product tasks |
+| Task-specific UniZyme features and TS guidance | TS and downstream tasks |
+| Test reactant features | Direct evaluation of both downstream checkpoints |
+| Raw reactant conformers and graphs | Preparing missing Uni-Mol2 features for training |
+| Ranking feature tables | Compatibility training and evaluation |
 | `uspto-pretraining` | Optional product-decoder pretraining from scratch |
 
-The 18 ZIPs total 118.97 GB and contain about 122.40 GB of files after extraction.
-Budget for both while unpacking. Archive sizes and file counts are listed in
-[the asset manifest](../docs/assets.json); download links will follow the separate
-asset upload.
+The download is 42.60 GB. Exact download and extracted sizes are listed in
+[the asset manifest](../docs/assets.json). Allow space for the archive, extracted
+files, and any training features generated locally. The compact bundle replaces
+the previous full-cache download; extract it into a fresh repository checkout.
 
 Expected layout:
 
@@ -31,7 +34,8 @@ data/
   work_units.jsonl
   splits/                 # Fixed task records, indices and negative candidates
   features/
-    packed/               # index.json and deduplicated NPZ objects
+    packed/               # Graphs/metadata plus fixed downstream-test Uni-Mol2 outputs
+    unimol_inputs/        # Full reactant conformers, atomic numbers and SMILES
     molecule/             # TS-training coordinates
     molecule_aligned/     # Downstream reactant coordinates
     enzyme_pocket128/
@@ -55,5 +59,23 @@ For exact table replay, use the provided task splits, negative-candidate manifes
 task-specific enzyme features, TS guidance and checkpoint together. The ranking
 test cache has its own enzyme row ordering; do not merge it into the training
 cache by row number. The released loader joins by enzyme key.
+
+## Prepare training features
+
+```bash
+pip install --no-build-isolation -r requirements-encoders.txt
+python code/prepare_reactant_features.py --device cuda:0
+```
+
+Use `--task ts`, `--task ranking` or `--task product` to prepare a single task;
+`--split train val` selects splits and `--dry-run` reports the missing conformers.
+The default prepares all task splits. Identical reactants are encoded once and
+shared by work ID; existing evaluation features are preserved. Interrupted runs
+reuse completed objects. Output files go into `data/features/packed/generated/`.
+
+The optimized UniZyme enzyme checkpoint and task-specific enzyme caches are
+retained. Its inputs include ESM-C residue embeddings, structure coordinates and
+energy features. Uni-Mol2 encodes the reactants separately; energy values alone
+cannot replace either encoder's complete inputs.
 
 The ZIP download location will be added after the asset files are uploaded.

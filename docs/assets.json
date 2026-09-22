@@ -1,170 +1,55 @@
 {
-  "release": "2026-09-22",
-  "format": "independent ZIP archives",
+  "release": "2026-09-22-compact",
+  "format": "standard ZIP64 archive",
   "extract_to": "repository root",
-  "total_bytes": 118965214552,
+  "total_bytes": 42595844970,
+  "uncompressed_bytes": 46022713152,
   "archives": [
     {
-      "file": "zympro-checkpoints.zip",
-      "group": "checkpoints",
-      "bytes": 837730628,
-      "files": 7,
-      "uncompressed_bytes": 1013019872,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-core-data-01-of-02.zip",
-      "group": "core-data",
-      "bytes": 8348306143,
-      "files": 53798,
-      "uncompressed_bytes": 8589874927,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-core-data-02-of-02.zip",
-      "group": "core-data",
-      "bytes": 5819137728,
-      "files": 378950,
-      "uncompressed_bytes": 6364698560,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-ranking-features-01-of-03.zip",
-      "group": "ranking-features",
-      "bytes": 7478510629,
-      "files": 22858,
-      "uncompressed_bytes": 8002590702,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-ranking-features-02-of-03.zip",
-      "group": "ranking-features",
-      "bytes": 8291186954,
-      "files": 1,
-      "uncompressed_bytes": 9112663056,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-ranking-features-03-of-03.zip",
-      "group": "ranking-features",
-      "bytes": 948639833,
-      "files": 8,
-      "uncompressed_bytes": 1395472720,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-01-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8587592500,
-      "files": 94772,
-      "uncompressed_bytes": 8589157487,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-02-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8588928312,
-      "files": 4288,
-      "uncompressed_bytes": 8588194426,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-03-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8588960581,
-      "files": 5544,
-      "uncompressed_bytes": 8588006327,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-04-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8585200956,
-      "files": 3536,
-      "uncompressed_bytes": 8584605286,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-05-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8589751313,
-      "files": 2491,
-      "uncompressed_bytes": 8589322857,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-06-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8589168843,
-      "files": 3246,
-      "uncompressed_bytes": 8588609233,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-07-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8588478290,
-      "files": 2860,
-      "uncompressed_bytes": 8587990992,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-08-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8587410654,
-      "files": 3442,
-      "uncompressed_bytes": 8586823768,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-09-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8590142900,
-      "files": 3282,
-      "uncompressed_bytes": 8589580638,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-10-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 8584662030,
-      "files": 4076,
-      "uncompressed_bytes": 8583961180,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-reactant-features-11-of-11.zip",
-      "group": "reactant-features",
-      "bytes": 1195327173,
-      "files": 313,
-      "uncompressed_bytes": 1195276445,
-      "independent_zip": true,
-      "crc_verified": true
-    },
-    {
-      "file": "zympro-uspto-pretraining.zip",
-      "group": "uspto-pretraining",
-      "bytes": 166079085,
-      "files": 3,
-      "uncompressed_bytes": 845627196,
+      "file": "zympro-assets-compact.zip",
+      "group": "complete-compact-assets",
+      "bytes": 42595844970,
+      "files": 587954,
+      "uncompressed_bytes": 46022713152,
       "independent_zip": true,
       "crc_verified": true
     }
-  ]
+  ],
+  "contents": {
+    "checkpoints": {
+      "files": 7,
+      "compressed_bytes": 837729724,
+      "uncompressed_bytes": 1013019872
+    },
+    "core-data": {
+      "files": 432747,
+      "compressed_bytes": 14099013258,
+      "uncompressed_bytes": 14954573380
+    },
+    "ranking-features": {
+      "files": 22867,
+      "compressed_bytes": 16713973864,
+      "uncompressed_bytes": 18510726478
+    },
+    "reactant-test-cache": {
+      "files": 96553,
+      "compressed_bytes": 10618972455,
+      "uncompressed_bytes": 10618972455
+    },
+    "uspto-pretraining": {
+      "files": 3,
+      "compressed_bytes": 166078697,
+      "uncompressed_bytes": 845627196
+    },
+    "reactant-inputs": {
+      "files": 35777,
+      "compressed_bytes": 62050482,
+      "uncompressed_bytes": 79793771
+    }
+  },
+  "cached_evaluation": {
+    "ranking_test_groups": 7173,
+    "product_test_reactions": 12857
+  },
+  "training_preparation": "python code/prepare_reactant_features.py --device cuda:0"
 }

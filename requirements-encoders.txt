@@ -1,2 +1,2 @@
-# Optional: rerunning Uni-Mol2; unnecessary for cached-feature task training/evaluation.
+# Uni-Mol2 feature preparation before training; downstream test caches are included.
 git+https://github.com/dptech-corp/Uni-Core.git@ace6fae1c8479a9751f2bb1e1d6e4047427bc134
