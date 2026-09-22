@@ -6665,8 +6665,8 @@ def evaluate_inference(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="ZymPro Stage 1 TS-only symmetric pair DDPM training.")
-    parser.add_argument("--config", type=Path, default=Path("configs/q15_ts.yaml"))
+    parser = argparse.ArgumentParser(description="Train the ZymPro transition-state generator and Corrector.")
+    parser.add_argument("--config", type=Path, default=Path("configs/ts.yaml"))
     parser.add_argument("--overfit-batch", "--overfit_batch", action="store_true")
     parser.add_argument(
         "--smoke",

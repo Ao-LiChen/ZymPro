@@ -11791,8 +11791,8 @@ def evaluate_geometry(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="ZymPro Product bond branch training.")
-    parser.add_argument("--config", type=Path, default=Path("configs/q15_product.yaml"))
+    parser = argparse.ArgumentParser(description="Train or evaluate ZymPro product generation.")
+    parser.add_argument("--config", type=Path, default=Path("configs/product.yaml"))
     parser.add_argument("--overfit-batch", "--overfit_batch", action="store_true")
     parser.add_argument("--num-batches", "--num_batches", type=int, default=0)
     parser.add_argument("--max-steps", "--max_steps", type=int, default=None)

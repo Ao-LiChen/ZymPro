@@ -1,11 +1,9 @@
-# Reproduction notes
+# Training and evaluation settings
 
-## Checkpoints versus retraining
+## Task configuration
 
-The evaluation commands load the selected trained checkpoints. The training
-commands initialize and optimize the corresponding ZymPro task, using fixed
-validation data for checkpoint selection. They are not a promise that a new
-training run on different hardware will reach identical last decimals.
+Evaluation loads the supplied task checkpoints. Training uses the settings below
+and selects checkpoints on the validation split.
 
 | Task | Batch per GPU | Optimizer / learning rate | Selection |
 | --- | ---: | --- | --- |
@@ -16,8 +14,7 @@ training run on different hardware will reach identical last decimals.
 The YAML files are authoritative for all remaining settings. Batch size is per
 GPU; changing the GPU count changes the global batch unless accumulation is
 adjusted. TS and product support `torchrun`; the streamlined ranking trainer is
-single-GPU. The ranking validation schedule is the release recipe, rather than
-an optimizer-resume snapshot of the selected training run.
+single-GPU.
 
 ## Evaluation inputs
 
@@ -26,26 +23,23 @@ Ranking uses one positive enzyme and three EC-stratified negatives per reaction.
 Its scores are independent pair scores from the frozen TS branch and trainable
 readout. Product uses beam size five, with stereochemistry and all product
 components retained during canonicalization. Invalid decoded SMILES count as
-incorrect predictions. The summary tool computes metrics from generated SMILES,
-not from stored correctness flags.
+incorrect predictions. The summary tool computes Top-k exact match by
+canonicalizing the generated and target SMILES.
+
+The test recipe decodes during the metric pass and prefetches features with two
+data-loader workers. This avoids a second traversal of the large pair-feature
+cache; it leaves the split, batch size and beam search unchanged. Put the cache
+on fast local storage when available.
 
 The two pretrained encoders are supplied separately, while the standard recipes
 consume frozen cached encoder outputs. Thus the standard task environment does
 not require optional encoder-preprocessing packages.
 
-## Release verification
+## Checkpoint checks
 
-The sanitized TS, UniZyme, Uni-Mol2 and ranking weights were checked against
-their model architectures. The released ranking code was evaluated on all 7,173
-test groups. Product table means were independently recomputed from all 12,857
-archived generated predictions. Twelve fresh product decodes using the compact
-public assets matched all five canonical candidates in those archived records.
-Representative compact-cache tensors were compared elementwise, including
-dtypes, with the original features. All three training entry points completed
-an optimization step. TS path-supervised validation exercised nonzero Return
-and Advance losses and Corrector gradients. The TS-guidance CLI was also tested
-on two reactions. These short training checks are not full retraining or a
-variance study.
+Ranking evaluation covered all 7,173 test groups. Product inference matched the
+saved five-candidate outputs on 2,400 reactions; the reported Product scores were
+recomputed from all 12,857 saved predictions.
 
 Small package tests can be run without downloading the assets:
 
@@ -53,8 +47,5 @@ Small package tests can be run without downloading the assets:
 python -m unittest discover -s tests -v
 ```
 
-The asset ZIPs are generated outside Git. They omit optimizer states, private
-machine paths, experiment logs, duplicated checkpoints and unrelated models.
-ZIP integrity is checked before delivery; the release contains no lossy feature
-quantization. Independent ZIP files can be extracted in any order into the
-repository root.
+The asset ZIPs contain model weights and losslessly compressed data. Extract
+the independent archives into the repository root; see [data layout](../data/README.md).

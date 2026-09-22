@@ -216,7 +216,7 @@ product:
   - '[S@@+]'
   - '[Se+]'
   smiles_max_len: 512
-  smiles_decode_min_token_acc: 0.8
+  smiles_decode_min_token_acc: 0.0
   smiles_memory_mode: atom_only
   smiles_token_encoder: true
   smiles_token_encoder_num_layers: 4
@@ -301,10 +301,10 @@ train:
   eval_batch_size: 24
   grad_accum_steps: 1
   shuffle: true
-  num_workers: 0
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 2
   pin_memory: true
-  persistent_workers: false
-  prefetch_factor: 1
   reset_worker_affinity: true
   precision: bf16
   optimizer: adamw

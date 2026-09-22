@@ -4,6 +4,18 @@ Download the separately distributed ZymPro asset ZIPs and extract **all required
 parts into the repository root**. Each archive is an ordinary independent ZIP;
 no `.z01` concatenation is needed. Numerical arrays retain their original dtypes.
 
+| Archive group | Required for |
+| --- | --- |
+| `checkpoints` | Released models and downstream training initializers |
+| `core-data` + all `reactant-features` parts | TS, ranking and product tasks |
+| All `ranking-features` parts | Compatibility ranking |
+| `uspto-pretraining` | Optional product-decoder pretraining from scratch |
+
+The 18 ZIPs total 118.97 GB and contain about 122.40 GB of files after extraction.
+Budget for both while unpacking. Archive sizes and file counts are listed in
+[the asset manifest](../docs/assets.json); download links will follow the separate
+asset upload.
+
 Expected layout:
 
 ```text
