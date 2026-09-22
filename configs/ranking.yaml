@@ -1,0 +1,91 @@
+seed: 20260705
+data:
+  work_units: data/work_units.jsonl
+  unimol_output_dir: data/features/unimol_packed_only
+  graph_feature_dir: data/features/graph_packed_only
+  molecule_feature_dir: data/features/molecule_aligned
+  ts_feature_dir: data/features/ts
+  enzyme_feature_dir: data/ranking/trainval/enzyme_features
+  enzyme_feature_require_precomputed: true
+  enzyme_feature_required_global_keys:
+  - E_active_global_rep
+  - E_binding_global_rep
+  - E_awsem_global_energy
+  max_atoms: 96
+  max_pocket_residues: 32
+  max_records: 0
+  require_engineering_ok: false
+  distance_scale: 10.0
+  residual_target_scale_A: 2.0
+  max_ts_distance: 40.0
+  sort_by_atoms: false
+  include_product_fields: false
+  include_product_distance: false
+  include_product_bonds: false
+  exclude_validation_tiers:
+  - invalid_candidate
+  ts_sample_mode: primary
+  ts_path_neighbor_window: 1
+  ts_path_sample_prob: 0.0
+  ts_path_require_full_path_ok: true
+  packed_feature_lmdb: data/features/packed
+  use_all_mapped_smiles_for_product: true
+  allow_ts_missing_product_samples: true
+  product_parse_mapped_smiles_on_the_fly: false
+  product_require_molecule_features: true
+  product_require_unimol_atom_order_match: false
+  require_molecule_reactant_xyz: true
+  record_cache_path: data/splits/ranking_records.jsonl
+  record_cache_trust_existing: true
+  ts_guidance_cache_dir: null
+  ts_guidance_cache_required: false
+  ts_candidate_cache_dir: null
+  ts_candidate_cache_required: false
+split:
+  train: 0.8
+  val: 0.1
+  test: 0.1
+  seed: 20260705
+  group_by: explicit_indices_rule_disjoint
+  indices_path: data/splits/ranking_indices.json
+ts_ec_negatives:
+  enabled: true
+  eval_enabled: true
+  test_enabled: false
+  manifest_path: data/splits/ranking_negatives.jsonl
+  levels:
+  - L1
+  - L2
+  - L3
+  seed: 20260705
+  negative_tier_loss_weight: 0.0
+  drop_cross_geometry: true
+  force_full_enzyme_mask: false
+  train_match_enzyme_feature_source: false
+  train_drop_source_unmatched_groups: false
+  train_role_balanced_multiview: false
+  enzyme_feature_source_index_path: null
+  data_source_label: enzyme_ec_negative
+  return_groups: true
+  resample_negatives_by_epoch: true
+  train_negatives_per_level: 1
+  eval_negatives_per_level: 1
+  skip_missing_flat_negatives: false
+train:
+  batch_size: 8
+  eval_batch_size: 16
+  num_workers: 0
+  lr_pair: 2.0e-07
+  lr_readout: 0.0001
+  weight_decay: 0.01
+  max_epochs: 30
+  validate_every: 1000
+  early_stop_patience: 8
+  grad_clip: 1.0
+  output_dir: outputs/ranking
+assets:
+  checkpoint: checkpoints/ranking.pt
+  initializer: checkpoints/ranking_init.pt
+  geometry_checkpoint: checkpoints/ts.pt
+  trainval_cache: data/ranking/trainval
+  test_cache: data/ranking/test

@@ -1,0 +1,10 @@
+# Install PyTorch 2.1.0 with the CUDA build suitable for your machine first.
+numpy==1.23.5
+scipy==1.15.3
+scikit-learn==1.3.1
+PyYAML==6.0.1
+rdkit-pypi==2022.3.5
+lmdb==2.2.1
+biopython==1.81
+tqdm>=4.66
+-e .

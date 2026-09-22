@@ -1,3 +1,4 @@
 # Figures
 
-Upload the method overview to this directory as `figure2.pdf`.
+`figure3.pdf` is the current manuscript's method overview. `figure3.png` is its
+README preview, rendered from the same PDF.

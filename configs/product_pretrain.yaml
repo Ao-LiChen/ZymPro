@@ -1,0 +1,200 @@
+seed: 20260705
+data:
+  external_only: true
+  extra_train_datasets:
+  - name: uspto_mit_v3safe_train
+    type: uspto_mit
+    csv_path: data/uspto_mit/train.csv
+    product_reagent_condition: false
+    max_atoms: 96
+    prefilter: false
+    strict_getitem: true
+  extra_val_datasets:
+  - name: uspto_mit_v3safe_val
+    type: uspto_mit
+    csv_path: data/uspto_mit/val.csv
+    product_reagent_condition: false
+    max_atoms: 96
+    prefilter: false
+    strict_getitem: true
+  extra_test_datasets:
+  - name: uspto_mit_v3safe_test
+    type: uspto_mit
+    csv_path: data/uspto_mit/test.csv
+    product_reagent_condition: false
+    max_atoms: 96
+    prefilter: false
+    strict_getitem: true
+model:
+  freeze_parameter_prefixes:
+  - memory.
+  - ts.
+  - ts_feasibility_head.
+  strict_frozen_prefix_load: false
+  reactant_encoder_mode: cached
+  freeze_shared_encoder: true
+  freeze_ts_branch: true
+  freeze_unused_ts_final_pair_to_atom: true
+  d_model: 384
+  d_pair: 192
+  num_layers: 2
+  num_heads: 8
+  timesteps: 1000
+  beta_schedule: cosine
+  dropout: 0.1
+  use_atom_features: true
+  use_charge: true
+  use_chirality: false
+  condition_on_reactant_distance: true
+  reactant_distance_rbf: true
+  reactant_distance_num_rbf: 32
+  reactant_distance_cutoff_A: 40.0
+  distance_scale_A: 10.0
+  predict_type: x0_residual
+  residual_target_scale_A: 2.0
+  use_self_conditioning: true
+  use_ts_feasibility_head: false
+  use_product_reaction_center_head: false
+  use_product_smiles_decoder: true
+  use_product_smiles_token_encoder: true
+  product_smiles_memory_mode: atom_only
+  product_smiles_source_num_layers: 0
+  product_smiles_source_copy_mode: none
+  product_smiles_dropout: 0.1
+  product_smiles_hidden_mult: 4.0
+  product_smiles_num_layers: 4
+  product_smiles_num_heads: 6
+  product_smiles_token_encoder_num_layers: 4
+  product_smiles_token_encoder_num_heads: 6
+  product_smiles_token_encoder_dropout: 0.1
+  product_smiles_token_encoder_atom_init: true
+  product_smiles_token_encoder_atom_gate_init: 0.5
+  product_smiles_token_encoder_atom_scale: 1.0
+  product_smiles_token_enzyme_tokens: false
+  product_smiles_token_enzyme_pair_bias: false
+  product_smiles_token_ee_pair_bias: false
+  product_smiles_token_ts_pair_bias: false
+  product_ts_guide_mode: none
+  train_product_parameter_prefixes:
+  - product_smiles_token_encoder.
+  - product_smiles_decoder.
+  product_param_lr_multipliers:
+    product_smiles_token_encoder.: 1.0
+    product_smiles_decoder.: 1.0
+product:
+  smiles_tokenizer: molecular_transformer
+  smiles_target_mode: full_product
+  smiles_source_format: mixed
+  smiles_vocab_tokens_path: configs/smiles_vocab.json
+  smiles_vocab_extra_tokens:
+  - '[S@+]'
+  - '[S@@+]'
+  - '[Se+]'
+  smiles_max_len: 512
+  smiles_memory_mode: atom_only
+  smiles_token_encoder: true
+  smiles_token_encoder_num_layers: 4
+  smiles_token_encoder_num_heads: 6
+  smiles_token_encoder_dropout: 0.1
+  smiles_token_encoder_atom_init: true
+  smiles_token_encoder_atom_gate_init: 0.5
+  smiles_token_encoder_atom_scale: 1.0
+  smiles_token_enzyme_tokens: false
+  smiles_token_enzyme_pair_bias: false
+  smiles_token_ee_pair_bias: false
+  smiles_token_ts_pair_bias: false
+  smiles_source_token_atom_mask: true
+  smiles_source_copy_mode: none
+  ts_guide_mode: none
+  ts_guide_cache_required: false
+  decode_eval: false
+  smiles_decode_min_token_acc: 1.1
+  precompute_labels_in_collate: true
+loss:
+  lambda_product_smiles_ce: 1.0
+  product_smiles_eos_weight: 2.0
+  product_smiles_eos_topk_k: 16
+  lambda_product_smiles_copy_gate_mean: 0.0
+  lambda_product_smiles_copy_neg_bce: 0.0
+  lambda_product_smiles_rc_bce: 0.0
+train:
+  disable_artifact_digests: true
+  task: product_smiles
+  output_dir: outputs/uspto_pretrain
+  require_allenzyme_features: false
+  frozen_eval_module_prefixes:
+  - memory
+  - ts
+  expected_split_counts:
+    train: 396539
+    val: 29084
+    test: 38778
+  feature_dims:
+    r_atom_dim: 768
+    r_pair_dim: 512
+    e_res_dim: 1024
+    e_pair_dim: 5
+  sync_feature_dims: false
+  batch_size: 12
+  eval_batch_size: 16
+  grad_accum_steps: 2
+  shuffle: true
+  num_workers: 6
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  reset_worker_affinity: true
+  precision: bf16
+  optimizer: adamw
+  lr: 0.0002
+  adamw_betas:
+  - 0.9
+  - 0.95
+  min_lr: 2.0e-05
+  lr_schedule: constant
+  lr_plateau: true
+  lr_plateau_metric: val/product_smiles_token_acc
+  lr_plateau_mode: max
+  lr_plateau_patience: 6
+  lr_plateau_factor: 0.5
+  lr_plateau_min_delta: 0.0
+  warmup_steps: 2000
+  weight_decay: 0.001
+  grad_clip: 1.0
+  max_steps: 0
+  log_every: 20
+  log_product_grad_metrics: true
+  log_product_grad_until_step: 4
+  log_product_grad_prefixes:
+  - product_smiles_token_encoder.
+  - product_smiles_decoder.
+  save_every: 1000
+  eval_every: 1000
+  keep_checkpoints: 4
+  bucket_by_atoms: true
+  atom_bucket_size: 8192
+  eval_bucket_by_atoms: true
+  eval_atom_bucket_size: 8192
+  val_eval_max_examples: 0
+  val_eval_max_batches: 0
+  final_eval_split: val
+  wandb: false
+  wandb_project: zympro-v3
+  wandb_run_name: zympro-uspto-pretrain
+  early_stop_metric: val/product_smiles_token_acc
+  early_stop_mode: max
+  early_stop_patience: 12
+  early_stop_min_delta: 5.0e-05
+  skip_final_eval: true
+  auto_resume: false
+  forbid_resume: false
+  resume_load_optimizer: true
+  resume_skip_optimizer_on_mismatch: false
+  reset_early_stop_on_resume: false
+  reset_lr_plateau_on_resume: false
+  wandb_disable_stats: true
+  comment: USPTO-MIT mixed-source reaction-SMILES pretraining without enzyme or transition-state
+    conditioning.
+ddp:
+  backend: nccl
+  find_unused_parameters: true
