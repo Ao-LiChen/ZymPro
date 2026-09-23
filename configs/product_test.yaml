@@ -265,7 +265,7 @@ product:
   smiles_final_decode_max_examples: 0
   smiles_decode_dump_path: outputs/product_test/predictions.jsonl
   smiles_decode_dump_all_ranks: true
-  smiles_decode_dump_max_examples: 11275
+  smiles_decode_dump_max_examples: 9544
   smiles_decode_dump_overwrite: true
   smiles_decode_subset_strategy: stratified
   smiles_decode_subset_seed: 20260705

@@ -78,21 +78,21 @@ the full training output cache is generated locally instead of downloaded.
 python code/evaluate_ranking.py --device cuda:0
 ```
 
-This scores **6,251 reactions × four enzyme candidates** and writes
+This scores **6,118 reactions × four enzyme candidates** and writes
 `outputs/ranking_test/metrics.json` and per-candidate predictions. Each candidate
 is scored independently; the other candidates are used only for ranking metrics.
 
 | Metric | Checkpoint evaluation |
 | --- | ---: |
-| Top-1 | 64.45 |
-| MRR | 79.31 |
-| Hits@2 | 84.34 |
-| ROC-AUC | 81.32 |
-| PR-AUC | 62.53 |
-| BEDROC (α = 85) | 85.92 |
-| BEDROC (α = 20) | 76.57 |
-| EF (5%) | 3.26 |
-| EF (10%) | 3.08 |
+| Top-1 | 64.96 |
+| MRR | 79.63 |
+| Hits@2 | 84.70 |
+| ROC-AUC | 81.51 |
+| PR-AUC | 62.93 |
+| BEDROC (α = 85) | 86.28 |
+| BEDROC (α = 20) | 76.96 |
+| EF (5%) | 3.28 |
+| EF (10%) | 3.10 |
 
 Metrics other than enrichment factors are shown on a 0–100 scale.
 
@@ -104,9 +104,9 @@ python code/evaluate_product.py --device cuda:0
 torchrun --standalone --nproc_per_node=8 code/evaluate_product.py
 ```
 
-Evaluation uses the fixed **11,275-example** product-disjoint test set, beam size
+Evaluation uses the fixed **9,544-example** product-disjoint test set, beam size
 five, and canonical complete-product SMILES. The selected checkpoint gives
-**Top-1 48.94 / Top-3 64.33 / Top-5 69.76**.
+**Top-1 53.04 / Top-3 67.06 / Top-5 72.27**.
 Predictions and metrics are saved under `outputs/product_test/`.
 For an independently computed summary of any saved prediction files:
 

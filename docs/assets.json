@@ -4,7 +4,7 @@
   "archives": [
     {
       "file": "zympro-dataset.zip",
-      "bytes": 30166475,
+      "bytes": 30140847,
       "files": 10
     },
     {
@@ -105,7 +105,7 @@
   ],
   "cached_evaluation": {
     "ts": 3142,
-    "ranking": 6251,
-    "product": 11275
+    "ranking": 6118,
+    "product": 9544
   }
 }
