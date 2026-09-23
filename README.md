@@ -104,9 +104,9 @@ python code/evaluate_product.py --device cuda:0
 torchrun --standalone --nproc_per_node=8 code/evaluate_product.py
 ```
 
-Evaluation uses the fixed **9,544-example** product-disjoint test set, beam size
+Evaluation uses the fixed **9,519-example** product-disjoint test set, beam size
 five, and canonical complete-product SMILES. The selected checkpoint gives
-**Top-1 53.04 / Top-3 67.06 / Top-5 72.27**.
+**Top-1 53.17 / Top-3 67.22 / Top-5 72.44**.
 Predictions and metrics are saved under `outputs/product_test/`.
 For an independently computed summary of any saved prediction files:
 

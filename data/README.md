@@ -77,5 +77,5 @@ retained. Its inputs include ESM-C residue embeddings, structure coordinates and
 energy features. Uni-Mol2 encodes the reactants separately; energy values alone
 cannot replace either encoder's complete inputs.
 
-The dataset contains 6,118 ranking test groups and 9,544 product test reactions.
+The dataset contains 6,118 ranking test groups and 9,519 product test reactions.
 TS generation uses 28,974 training, 3,141 validation and 3,142 test reactions.
