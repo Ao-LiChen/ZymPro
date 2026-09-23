@@ -1,55 +1,111 @@
 {
-  "release": "2026-09-22-compact",
-  "format": "standard ZIP64 archive",
+  "format": "independent ZIP archives",
   "extract_to": "repository root",
-  "total_bytes": 42595844970,
-  "uncompressed_bytes": 46022713152,
   "archives": [
     {
-      "file": "zympro-assets-compact.zip",
-      "group": "complete-compact-assets",
-      "bytes": 42595844970,
-      "files": 587954,
-      "uncompressed_bytes": 46022713152,
-      "independent_zip": true,
-      "crc_verified": true
+      "file": "zympro-dataset.zip",
+      "bytes": 30169142,
+      "files": 10
+    },
+    {
+      "file": "zympro-assets-01.zip",
+      "files": 8037,
+      "bytes": 2000289176
+    },
+    {
+      "file": "zympro-assets-02.zip",
+      "files": 10434,
+      "bytes": 2001082417
+    },
+    {
+      "file": "zympro-assets-03.zip",
+      "files": 9656,
+      "bytes": 2000952543
+    },
+    {
+      "file": "zympro-assets-04.zip",
+      "files": 11118,
+      "bytes": 2001118601
+    },
+    {
+      "file": "zympro-assets-05.zip",
+      "files": 24673,
+      "bytes": 2002492500
+    },
+    {
+      "file": "zympro-assets-06.zip",
+      "files": 228345,
+      "bytes": 2021537971
+    },
+    {
+      "file": "zympro-assets-07.zip",
+      "files": 96524,
+      "bytes": 2008909708
+    },
+    {
+      "file": "zympro-assets-08.zip",
+      "files": 46741,
+      "bytes": 1739921966
+    },
+    {
+      "file": "zympro-assets-09.zip",
+      "files": 10890,
+      "bytes": 2001195719
+    },
+    {
+      "file": "zympro-assets-10.zip",
+      "files": 9174,
+      "bytes": 1068665404
+    },
+    {
+      "file": "zympro-assets-11.zip",
+      "files": 6,
+      "bytes": 1672962820
+    },
+    {
+      "file": "zympro-assets-12.zip",
+      "files": 6,
+      "bytes": 1922233828
+    },
+    {
+      "file": "zympro-assets-13.zip",
+      "files": 1,
+      "bytes": 8291186954
+    },
+    {
+      "file": "zympro-assets-14.zip",
+      "files": 92300,
+      "bytes": 2006272256
+    },
+    {
+      "file": "zympro-assets-15.zip",
+      "files": 1147,
+      "bytes": 1999859123
+    },
+    {
+      "file": "zympro-assets-16.zip",
+      "files": 882,
+      "bytes": 1994189336
+    },
+    {
+      "file": "zympro-assets-17.zip",
+      "files": 816,
+      "bytes": 1999879729
+    },
+    {
+      "file": "zympro-assets-18.zip",
+      "files": 707,
+      "bytes": 1998330165
+    },
+    {
+      "file": "zympro-assets-19.zip",
+      "files": 36489,
+      "bytes": 1820737730
     }
   ],
-  "contents": {
-    "checkpoints": {
-      "files": 7,
-      "compressed_bytes": 837729724,
-      "uncompressed_bytes": 1013019872
-    },
-    "core-data": {
-      "files": 432747,
-      "compressed_bytes": 14099013258,
-      "uncompressed_bytes": 14954573380
-    },
-    "ranking-features": {
-      "files": 22867,
-      "compressed_bytes": 16713973864,
-      "uncompressed_bytes": 18510726478
-    },
-    "reactant-test-cache": {
-      "files": 96553,
-      "compressed_bytes": 10618972455,
-      "uncompressed_bytes": 10618972455
-    },
-    "uspto-pretraining": {
-      "files": 3,
-      "compressed_bytes": 166078697,
-      "uncompressed_bytes": 845627196
-    },
-    "reactant-inputs": {
-      "files": 35777,
-      "compressed_bytes": 62050482,
-      "uncompressed_bytes": 79793771
-    }
-  },
   "cached_evaluation": {
-    "ranking_test_groups": 7173,
-    "product_test_reactions": 12857
-  },
-  "training_preparation": "python code/prepare_reactant_features.py --device cuda:0"
+    "ts": 3142,
+    "ranking": 6251,
+    "product": 11698
+  }
 }

@@ -51,7 +51,7 @@ All commands below run from the repository root.
 
 ## Data and pretrained weights
 
-The compact release ZIP contains the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
+The release archives contain the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
 encoder, TS generator, compatibility scorer, product decoder and its pretraining
 initializer. It also contains the fixed splits, EC-stratified negative candidates,
 training reaction paths and energies, task-specific enzyme features, generated TS
@@ -59,10 +59,10 @@ guidance, and the fixed reactant features needed by both downstream test sets.
 
 **Asset download links will be added after the separate files are uploaded.**
 The repository itself does not contain the binary assets. Extract the required
-ZIP into this directory. The download is a standard ZIP64 archive.
+ZIP archives into this directory. Each archive is a standard ZIP64 file.
 See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
 
-The compact bundle is **one ZIP, 42.60 GB**, including all seven checkpoints.
+The release totals **42.58 GB across 20 ZIP archives**, including all seven checkpoints.
 The exact size and contents are listed in the [asset manifest](docs/assets.json).
 
 Repeated reactants share one compressed NPZ object. Test features retain their
@@ -78,24 +78,23 @@ the full training output cache is generated locally instead of downloaded.
 python code/evaluate_ranking.py --device cuda:0
 ```
 
-This scores **7,173 reactions × four enzyme candidates** and writes
+This scores **6,251 reactions × four enzyme candidates** and writes
 `outputs/ranking_test/metrics.json` and per-candidate predictions. Each candidate
 is scored independently; the other candidates are used only for ranking metrics.
 
 | Metric | Checkpoint evaluation |
 | --- | ---: |
-| Top-1 | 61.17 |
-| MRR | 77.40 |
-| Hits@2 | 82.94 |
-| ROC-AUC | 79.39 |
-| PR-AUC | 59.09 |
-| BEDROC (α = 85) | 83.67 |
-| BEDROC (α = 20) | 72.91 |
-| EF (5%) | 3.05 |
-| EF (10%) | 2.92 |
+| Top-1 | 64.45 |
+| MRR | 79.31 |
+| Hits@2 | 84.34 |
+| ROC-AUC | 81.32 |
+| PR-AUC | 62.53 |
+| BEDROC (α = 85) | 85.92 |
+| BEDROC (α = 20) | 76.57 |
+| EF (5%) | 3.26 |
+| EF (10%) | 3.08 |
 
-Metrics other than enrichment factors are shown on a 0–100 scale. This checkpoint
-gives Top-1 61.17; the paper reports a mean of 61.16.
+Metrics other than enrichment factors are shown on a 0–100 scale.
 
 ### Full-product generation
 
@@ -105,9 +104,9 @@ python code/evaluate_product.py --device cuda:0
 torchrun --standalone --nproc_per_node=8 code/evaluate_product.py
 ```
 
-Evaluation uses the fixed **12,857-example** product-disjoint test set, beam size
-five, and canonical complete-product SMILES. The selected checkpoint's recorded
-paper results are **Top-1 50.33 / Top-3 66.02 / Top-5 71.32**.
+Evaluation uses the fixed **11,698-example** product-disjoint test set, beam size
+five, and canonical complete-product SMILES. The selected checkpoint gives
+**Top-1 49.90 / Top-3 65.46 / Top-5 70.77**.
 Predictions and metrics are saved under `outputs/product_test/`.
 For an independently computed summary of any saved prediction files:
 

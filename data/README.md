@@ -1,7 +1,7 @@
 # Data and checkpoints
 
-Download `zympro-assets-compact.zip` and extract it **into the repository root**.
-This is a standard ZIP64 archive. Both downstream test sets have their required
+Download `zympro-dataset.zip` and every `zympro-assets-*.zip` archive, then extract
+all archives **into the repository root**. These are standard ZIP64 archives. Both downstream test sets have their required
 features included, with their original numerical values and dtypes.
 
 | Included content | Used by |
@@ -14,10 +14,9 @@ features included, with their original numerical values and dtypes.
 | Ranking feature tables | Compatibility training and evaluation |
 | `uspto-pretraining` | Optional product-decoder pretraining from scratch |
 
-The download is 42.60 GB. Exact download and extracted sizes are listed in
+The download is 42.58 GB. Exact archive sizes are listed in
 [the asset manifest](../docs/assets.json). Allow space for the archive, extracted
-files, and any training features generated locally. The compact bundle replaces
-the previous full-cache download; extract it into a fresh repository checkout.
+files, and any training features generated locally. Extract the archives into a fresh repository checkout.
 
 Expected layout:
 
@@ -78,4 +77,5 @@ retained. Its inputs include ESM-C residue embeddings, structure coordinates and
 energy features. Uni-Mol2 encodes the reactants separately; energy values alone
 cannot replace either encoder's complete inputs.
 
-The ZIP download location will be added after the asset files are uploaded.
+The dataset contains 6,251 ranking test groups and 11,698 product test reactions.
+TS generation uses 28,974 training, 3,141 validation and 3,142 test reactions.

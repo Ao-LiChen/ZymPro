@@ -31,7 +31,7 @@ data-loader workers. This avoids a second traversal of the large pair-feature
 cache; it leaves the split, batch size and beam search unchanged. Put the cache
 on fast local storage when available.
 
-The compact bundle contains the two pretrained encoders and the fixed features
+The asset bundle contains the two pretrained encoders and the fixed features
 for both downstream test sets. Evaluation uses the standard task environment.
 Before training, run `code/prepare_reactant_features.py` to generate missing
 Uni-Mol2 outputs from the supplied conformers and graph inputs. Task-specific
@@ -39,9 +39,8 @@ UniZyme outputs and energy/path supervision are already included.
 
 ## Checkpoint checks
 
-Ranking evaluation covered all 7,173 test groups. Product inference matched the
-saved five-candidate outputs on 2,400 reactions; the reported Product scores were
-recomputed from all 12,857 saved predictions.
+Ranking metrics use 6,251 test groups. Product metrics use all 11,698
+saved five-candidate predictions in the product-disjoint test split.
 
 Small package tests can be run without downloading the assets:
 
@@ -49,5 +48,5 @@ Small package tests can be run without downloading the assets:
 python -m unittest discover -s tests -v
 ```
 
-The compact ZIP contains model weights, losslessly compressed test features and
-training inputs. Extract it into the repository root; see [data layout](../data/README.md).
+The asset ZIPs contain model weights, losslessly compressed test features and
+training inputs. Extract them into the repository root; see [data layout](../data/README.md).
