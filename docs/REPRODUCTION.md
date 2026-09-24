@@ -37,7 +37,13 @@ Before training, run `code/prepare_reactant_features.py` to generate missing
 Uni-Mol2 outputs from the supplied conformers and graph inputs. Task-specific
 UniZyme outputs and energy/path supervision are already included.
 
-## Checkpoint checks
+## Archived checkpoint results
+
+The published repository summaries are point estimates from archived predictions
+restricted to the current test manifests. The September 25 refresh updates
+documentation and Figure 3; it does not retrain or re-evaluate checkpoints.
+Selection history and unresolved evaluation questions are recorded in
+[dataset version notes](DATASET_VERSION.md).
 
 Ranking metrics use 6,118 test groups. Product metrics use all 9,519
 saved five-candidate predictions in the product-disjoint test split.

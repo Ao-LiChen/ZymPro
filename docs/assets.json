@@ -4,7 +4,7 @@
   "archives": [
     {
       "file": "zympro-dataset.zip",
-      "bytes": 30004680,
+      "bytes": 30006445,
       "files": 10
     },
     {
@@ -107,5 +107,7 @@
     "ts": 3142,
     "ranking": 6118,
     "product": 9519
-  }
+  },
+  "dataset_documentation_date": "2026-09-25",
+  "asset_archives_reused_from": "2026-09-23"
 }
