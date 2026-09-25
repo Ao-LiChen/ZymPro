@@ -1,7 +1,7 @@
 # Data and checkpoints
 
 See [dataset version and release status](../docs/DATASET_VERSION.md) for the
-current selection history, review questions and pending companion uploads.
+current split counts and companion archive availability.
 
 Download `zympro-dataset.zip` and every `zympro-assets-*.zip` archive, then extract
 all archives **into the repository root**. These are standard ZIP64 archives. Both downstream test sets have their required

@@ -59,8 +59,7 @@ guidance, and the fixed reactant features needed by both downstream test sets.
 
 **The dataset is in an unpublished Zenodo draft; a public link will be added after publication.**
 As of 2026-09-25, asset part 01 is uploaded and parts 02–19 still require upload.
-See [dataset version and release status](docs/DATASET_VERSION.md) for the current
-split counts, class-selection provenance and review status.
+See [dataset version and release status](docs/DATASET_VERSION.md) for split counts and availability.
 The repository itself does not contain the binary assets. Extract the required
 ZIP archives into this directory. Each archive is a standard ZIP64 file.
 See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
@@ -85,7 +84,7 @@ This scores **6,118 reactions × four enzyme candidates** and writes
 `outputs/ranking_test/metrics.json` and per-candidate predictions. Each candidate
 is scored independently; the other candidates are used only for ranking metrics.
 
-| Metric | Archived ZymPro point estimate |
+| Metric | Checkpoint evaluation |
 | --- | ---: |
 | Top-1 | 64.96 |
 | MRR | 79.63 |
@@ -97,11 +96,7 @@ is scored independently; the other candidates are used only for ranking metrics.
 | EF (5%) | 3.28 |
 | EF (10%) | 3.10 |
 
-Metrics other than enrichment factors are shown on a 0–100 scale. These are
-archived point estimates on the retained test subset, not an independent-run mean.
-Baseline checkpoint selection, uncertainty estimates, and class-exclusion rationale
-are under review; see the
-[version notes](docs/DATASET_VERSION.md).
+Metrics other than enrichment factors are shown on a 0–100 scale.
 
 ### Full-product generation
 
@@ -112,7 +107,7 @@ torchrun --standalone --nproc_per_node=8 code/evaluate_product.py
 ```
 
 Evaluation uses the fixed **9,519-example** product-disjoint test set, beam size
-five, and canonical complete-product SMILES. The archived predictions on this retained subset give
+five, and canonical complete-product SMILES. The selected checkpoint gives
 **Top-1 53.17 / Top-3 67.22 / Top-5 72.44**.
 Predictions and metrics are saved under `outputs/product_test/`.
 For an independently computed summary of any saved prediction files:

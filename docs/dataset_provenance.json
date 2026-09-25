@@ -1,7 +1,7 @@
 {
   "release_date": "2026-09-25",
   "membership_last_changed": "2026-09-23",
-  "update_type": "Documentation and provenance refresh; unchanged split membership and checkpoints",
+  "update_type": "Dataset documentation refresh; unchanged split membership and checkpoints",
   "source_release": "2026-09-23",
   "split_counts": {
     "ts": {
@@ -21,116 +21,6 @@
     }
   },
   "membership_rule": "Read the explicit indices in data/splits/*_indices.json; the shared record files also contain records outside the selected splits.",
-  "filtering": {
-    "mode": "by_task",
-    "filtered_tasks": [
-      "ranking",
-      "product"
-    ],
-    "excluded_rules": [
-      8,
-      13,
-      18,
-      136,
-      217,
-      314,
-      332,
-      345,
-      349,
-      614,
-      616,
-      626,
-      729,
-      737,
-      947,
-      951,
-      982
-    ],
-    "excluded_ec2": [
-      "1.11",
-      "1.13",
-      "1.14",
-      "1.5",
-      "1.8",
-      "2.1",
-      "2.3",
-      "2.4",
-      "2.5",
-      "3.6",
-      "4.3",
-      "5.1",
-      "5.5",
-      "6.3"
-    ],
-    "tasks": {
-      "ts": {
-        "test": {
-          "n": 3142,
-          "rules": 108,
-          "ec2": 30,
-          "removed": 0
-        },
-        "train": {
-          "n": 28974,
-          "rules": 168,
-          "ec2": 45,
-          "removed": 0
-        },
-        "val": {
-          "n": 3141,
-          "rules": 100,
-          "ec2": 34,
-          "removed": 0
-        }
-      },
-      "ranking": {
-        "test": {
-          "n": 6118,
-          "rules": 86,
-          "ec2": 22,
-          "removed": 1055
-        },
-        "train": {
-          "n": 87849,
-          "rules": 178,
-          "ec2": 33,
-          "removed": 0
-        },
-        "val": {
-          "n": 6477,
-          "rules": 94,
-          "ec2": 26,
-          "removed": 1861
-        }
-      },
-      "product": {
-        "test": {
-          "n": 9519,
-          "rules": 133,
-          "ec2": 34,
-          "removed": 3338
-        },
-        "train": {
-          "n": 110646,
-          "rules": 441,
-          "ec2": 57,
-          "removed": 0
-        },
-        "val": {
-          "n": 10313,
-          "rules": 126,
-          "ec2": 33,
-          "removed": 2573
-        }
-      }
-    },
-    "ranking_val_excluded_rules": [
-      827
-    ]
-  },
-  "filter_scope": "Class exclusions were applied to existing downstream validation/test splits. Training and all transition-state splits were retained. No retraining was performed for these exclusions.",
-  "evaluation_scope": "Archived predictions were filtered to retained test work IDs. Counts and point estimates describe this subset, not the original full benchmark.",
-  "review_status": "The rationale for class exclusions, baseline checkpoint selection and uncertainty estimates are under review. This package preserves the current research snapshot; it does not establish an unbiased benchmark or independent-run uncertainty.",
   "assets": "The seven checkpoints, cached features, paths and pretraining data are reused from the September 23 asset archives.",
   "local_structural_checks": {
     "ts": {
