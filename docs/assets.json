@@ -1,114 +1,17 @@
 {
-  "format": "independent ZIP archives",
+  "format": "single ZIP64 archive",
   "extract_to": "repository root",
+  "release": "2026-09-25-ranking-v5",
   "archives": [
     {
-      "file": "zympro-dataset.zip",
-      "bytes": 29939974,
-      "files": 11
-    },
-    {
-      "file": "zympro-assets-01.zip",
-      "files": 8037,
-      "bytes": 2000289176
-    },
-    {
-      "file": "zympro-assets-02.zip",
-      "files": 10434,
-      "bytes": 2001082417
-    },
-    {
-      "file": "zympro-assets-03.zip",
-      "files": 9656,
-      "bytes": 2000952543
-    },
-    {
-      "file": "zympro-assets-04.zip",
-      "files": 11118,
-      "bytes": 2001118601
-    },
-    {
-      "file": "zympro-assets-05.zip",
-      "files": 24673,
-      "bytes": 2002492500
-    },
-    {
-      "file": "zympro-assets-06.zip",
-      "files": 228345,
-      "bytes": 2021537971
-    },
-    {
-      "file": "zympro-assets-07.zip",
-      "files": 96524,
-      "bytes": 2008909708
-    },
-    {
-      "file": "zympro-assets-08.zip",
-      "files": 46741,
-      "bytes": 1739921966
-    },
-    {
-      "file": "zympro-assets-09.zip",
-      "files": 10890,
-      "bytes": 2001195719
-    },
-    {
-      "file": "zympro-assets-10.zip",
-      "files": 9174,
-      "bytes": 1068665404
-    },
-    {
-      "file": "zympro-assets-11.zip",
-      "files": 6,
-      "bytes": 1672962820
-    },
-    {
-      "file": "zympro-assets-12.zip",
-      "files": 6,
-      "bytes": 1922233828
-    },
-    {
-      "file": "zympro-assets-13.zip",
-      "files": 1,
-      "bytes": 8291186954
-    },
-    {
-      "file": "zympro-assets-14.zip",
-      "files": 92300,
-      "bytes": 2006272256
-    },
-    {
-      "file": "zympro-assets-15.zip",
-      "files": 1147,
-      "bytes": 1999859123
-    },
-    {
-      "file": "zympro-assets-16.zip",
-      "files": 882,
-      "bytes": 1994189336
-    },
-    {
-      "file": "zympro-assets-17.zip",
-      "files": 816,
-      "bytes": 1999879729
-    },
-    {
-      "file": "zympro-assets-18.zip",
-      "files": 707,
-      "bytes": 1998330165
-    },
-    {
-      "file": "zympro-assets-19.zip",
-      "files": 36489,
-      "bytes": 1820737730
+      "file": "zympro-complete-20260925.zip",
+      "bytes": 42581761382,
+      "files": 587959
     }
   ],
   "cached_evaluation": {
     "ts": 3142,
     "ranking": 5255,
     "product": 9519
-  },
-  "dataset_documentation_date": "2026-09-25",
-  "asset_archives_reused_from": "2026-09-23",
-  "release": "2026-09-25-ranking-v5"
+  }
 }

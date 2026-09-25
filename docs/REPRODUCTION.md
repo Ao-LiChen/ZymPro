@@ -39,7 +39,7 @@ UniZyme outputs and energy/path supervision are already included.
 
 ## Checkpoint checks
 
-Ranking metrics use 6,118 test groups. Product metrics use all 9,519
+Ranking metrics use 5,255 test groups. Product metrics use all 9,519
 saved five-candidate predictions in the product-disjoint test split.
 
 Small package tests can be run without downloading the assets:

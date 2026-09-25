@@ -1,12 +1,14 @@
 # Dataset version and release status
 
-The September 25 documentation refresh synchronizes Figure 3 with the manuscript.
-Split membership and model checkpoints are unchanged from September 23.
+The September 25 ranking update filters validation and test rules, including
+records with excluded rules in multi-rule combinations. Training membership and
+model checkpoints are retained. Ranking splits contain 178/84/75 distinct rules;
+[ranking_split_update.json](ranking_split_update.json) lists the exclusions.
 
 | Task | Train | Validation | Test |
 | --- | ---: | ---: | ---: |
 | Transition-state generation | 28,974 | 3,141 | 3,142 |
-| Enzyme compatibility ranking | 87,849 | 6,477 | 6,118 |
+| Enzyme compatibility ranking | 87,849 | 6,464 | 5,255 |
 | Product generation | 110,646 | 10,313 | 9,519 |
 
 Explicit files in `data/splits/*_indices.json` define task membership. Shared record
@@ -15,10 +17,10 @@ files retain stable IDs and may contain records outside these indices.
 
 ## Assets and availability
 
-`zympro-dataset.zip` contains records, splits, and dataset documentation. The 19
-`zympro-assets-*.zip` archives contain model checkpoints and cached features.
-The dataset is in an unpublished Zenodo draft. Asset part 01 has been uploaded;
-parts 02–19 remain to be uploaded. A public link will be added after publication.
+`zympro-complete-20260925.zip` packages records, splits, documentation, model
+checkpoints, and all companion features into one 42.58 GB ZIP64 archive. Extract
+it into the repository root. The Zenodo record remains an unpublished draft;
+a public download link will be added after publication.
 
 ## Package checks
 

@@ -3,8 +3,8 @@
 See [dataset version and release status](../docs/DATASET_VERSION.md) for the
 current split counts and companion archive availability.
 
-Download `zympro-dataset.zip` and every `zympro-assets-*.zip` archive, then extract
-all archives **into the repository root**. These are standard ZIP64 archives. Both downstream test sets have their required
+Download `zympro-complete-20260925.zip`, then extract it **into the repository root**.
+This single ZIP64 archive includes all datasets and model assets. Both downstream test sets have their required
 features included, with their original numerical values and dtypes.
 
 | Included content | Used by |
@@ -17,9 +17,9 @@ features included, with their original numerical values and dtypes.
 | Ranking feature tables | Compatibility training and evaluation |
 | `uspto-pretraining` | Optional product-decoder pretraining from scratch |
 
-The download is 42.58 GB. Exact archive sizes are listed in
+The download is 42.58 GB. The exact archive size is listed in
 [the asset manifest](../docs/assets.json). Allow space for the archive, extracted
-files, and any training features generated locally. Extract the archives into a fresh repository checkout.
+files, and any training features generated locally. Extract the archive into a fresh repository checkout.
 
 Expected layout:
 

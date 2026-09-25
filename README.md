@@ -51,20 +51,19 @@ All commands below run from the repository root.
 
 ## Data and pretrained weights
 
-The release archives contain the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
+The release archive contains the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
 encoder, TS generator, compatibility scorer, product decoder and its pretraining
 initializer. It also contains the fixed splits, EC-stratified negative candidates,
 training reaction paths and energies, task-specific enzyme features, generated TS
 guidance, and the fixed reactant features needed by both downstream test sets.
 
 **The dataset is in an unpublished Zenodo draft; a public link will be added after publication.**
-As of 2026-09-25, asset part 01 is uploaded and parts 02–19 still require upload.
 See [dataset version and release status](docs/DATASET_VERSION.md) for split counts and availability.
-The repository itself does not contain the binary assets. Extract the required
-ZIP archives into this directory. Each archive is a standard ZIP64 file.
+The repository itself does not contain the binary assets. Extract
+`zympro-complete-20260925.zip` into this directory. It is a standard ZIP64 archive.
 See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
 
-The release totals **42.58 GB across 20 ZIP archives**, including all seven checkpoints.
+The release totals **42.58 GB in one ZIP archive**, including all seven checkpoints.
 The exact size and contents are listed in the [asset manifest](docs/assets.json).
 
 Repeated reactants share one compressed NPZ object. Test features retain their
