@@ -34,7 +34,7 @@ class PairFeatures:
         return out
 
 
-def model_from_assets(cfg, training=False, from_scratch=False):
+def model_from_assets(cfg, training=False):
     assets = cfg['assets']
     saved = torch.load(assets['checkpoint'], map_location='cpu', weights_only=False)
     scalar = HierarchicalInteractionSetScorer(**saved['pair_scorer_config'])
@@ -43,9 +43,6 @@ def model_from_assets(cfg, training=False, from_scratch=False):
                                    pair_input_mode='rglobal_only', dropout=0.1)
     if not training:
         model.load_trainable_state_dict(saved['trainable_model'], strict=True)
-    elif not from_scratch:
-        init = torch.load(assets['initializer'], map_location='cpu', weights_only=False)
-        model.pair_scorer.load_state_dict(init['model'], strict=True)
     return model, saved['pair_scorer_config']
 
 
@@ -127,7 +124,6 @@ def main(training=False):
     p.add_argument('--num-workers', type=int, default=0)
     p.add_argument('--limit-groups', type=int, default=0)
     p.add_argument('--max-steps', type=int, default=0)
-    p.add_argument('--from-scratch', action='store_true', help='Initialize the independent pair scorer randomly.')
     p.add_argument('--output-dir', type=Path)
     args = p.parse_args()
     cfg = load_config(args.config)
@@ -140,7 +136,7 @@ def main(training=False):
     device = torch.device(args.device)
     if device.type == 'cuda':
         torch.cuda.set_device(device)
-    model, scalar_cfg = model_from_assets(cfg, training, args.from_scratch)
+    model, scalar_cfg = model_from_assets(cfg, training)
     model = model.to(device)
     out = args.output_dir or Path('outputs/ranking_train' if training else f'outputs/ranking_{args.split}')
     out.mkdir(parents=True, exist_ok=True)

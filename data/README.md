@@ -9,7 +9,7 @@ features included, with their original numerical values and dtypes.
 
 | Included content | Used by |
 | --- | --- |
-| `checkpoints` | Released models and downstream training initializers |
+| `checkpoints` | Released models and product pretraining weights |
 | Records, splits, structures, energies and reaction paths | TS, ranking and product tasks |
 | Task-specific UniZyme features and TS guidance | TS and downstream tasks |
 | Test reactant features | Direct evaluation of both downstream checkpoints |
@@ -17,7 +17,7 @@ features included, with their original numerical values and dtypes.
 | Ranking feature tables | Compatibility training and evaluation |
 | `uspto-pretraining` | Optional product-decoder pretraining from scratch |
 
-The download is 42.58 GB. The exact archive size is listed in
+The download is 42.57 GB. The exact archive size is listed in
 [the asset manifest](../docs/assets.json). Allow space for the archive, extracted
 files, and any training features generated locally. Extract the archive into a fresh repository checkout.
 
@@ -29,7 +29,6 @@ checkpoints/
   unimol2_84m.pt
   ts.pt
   ranking.pt
-  ranking_init.pt
   product.pt
   product_pretrain.pt
 data/

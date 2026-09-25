@@ -63,7 +63,7 @@ The repository itself does not contain the binary assets. Extract
 `zympro-complete-20260925.zip` into this directory. It is a standard ZIP64 archive.
 See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
 
-The release totals **42.58 GB in one ZIP archive**, including all seven checkpoints.
+The release totals **42.57 GB in one ZIP archive**, including all six checkpoints.
 The exact size and contents are listed in the [asset manifest](docs/assets.json).
 
 Repeated reactants share one compressed NPZ object. Test features retain their
@@ -152,9 +152,9 @@ python code/train_ranking.py --config configs/ranking.yaml --device cuda:0
 ```
 
 The TS generator and encoder features stay frozen. Training updates the pair
-scorer and TS readout using the supplied independent-pair initializer. Add
-`--from-scratch` to initialize the pair scorer randomly instead. The fixed
-validation split controls model selection and early stopping.
+scorer and TS readout from random initialization. The fixed validation split
+controls model selection and early stopping. Evaluation loads the released
+`checkpoints/ranking.pt` weights.
 
 ### 3. Full-product generation
 

@@ -21,7 +21,7 @@
     }
   },
   "membership_rule": "Read the explicit indices in data/splits/*_indices.json; the shared record files also contain records outside the selected splits.",
-  "assets": "The seven checkpoints, cached features, paths and pretraining data are reused from the September 23 asset archives.",
+  "assets": "The six released checkpoints, cached features, paths and pretraining data are included from the September 23 asset archives.",
   "local_structural_checks": {
     "ts": {
       "split_counts": {

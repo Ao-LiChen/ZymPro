@@ -85,7 +85,6 @@ train:
   output_dir: outputs/ranking
 assets:
   checkpoint: checkpoints/ranking.pt
-  initializer: checkpoints/ranking_init.pt
   geometry_checkpoint: checkpoints/ts.pt
   trainval_cache: data/ranking/trainval
   test_cache: data/ranking/test

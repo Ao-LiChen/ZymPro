@@ -18,7 +18,7 @@ files retain stable IDs and may contain records outside these indices.
 ## Assets and availability
 
 `zympro-complete-20260925.zip` packages records, splits, documentation, model
-checkpoints, and all companion features into one 42.58 GB ZIP64 archive. Extract
+checkpoints, and all companion features into one 42.57 GB ZIP64 archive. Extract
 it into the repository root. The Zenodo record remains an unpublished draft;
 a public download link will be added after publication.
 
