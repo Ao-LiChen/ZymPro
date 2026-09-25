@@ -1,7 +1,7 @@
 {
   "release_date": "2026-09-25",
-  "membership_last_changed": "2026-09-23",
-  "update_type": "Dataset documentation refresh; unchanged split membership and checkpoints",
+  "membership_last_changed": "2026-09-25",
+  "update_type": "Ranking validation/test rule filtering",
   "source_release": "2026-09-23",
   "split_counts": {
     "ts": {
@@ -11,8 +11,8 @@
     },
     "ranking": {
       "train": 87849,
-      "val": 6477,
-      "test": 6118
+      "val": 6464,
+      "test": 5255
     },
     "product": {
       "train": 110646,
@@ -35,8 +35,8 @@
     "ranking": {
       "split_counts": {
         "train": 87849,
-        "val": 6477,
-        "test": 6118
+        "val": 6464,
+        "test": 5255
       },
       "unique_within_split": true,
       "work_ids_disjoint_across_splits": true
@@ -50,5 +50,11 @@
       "unique_within_split": true,
       "work_ids_disjoint_across_splits": true
     }
-  }
+  },
+  "ranking_rule_counts": {
+    "train": 178,
+    "val": 84,
+    "test": 75
+  },
+  "ranking_rule_filter": "docs/ranking_split_update.json"
 }

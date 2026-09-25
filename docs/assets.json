@@ -4,8 +4,8 @@
   "archives": [
     {
       "file": "zympro-dataset.zip",
-      "bytes": 30005703,
-      "files": 10
+      "bytes": 29939974,
+      "files": 11
     },
     {
       "file": "zympro-assets-01.zip",
@@ -105,9 +105,10 @@
   ],
   "cached_evaluation": {
     "ts": 3142,
-    "ranking": 6118,
+    "ranking": 5255,
     "product": 9519
   },
   "dataset_documentation_date": "2026-09-25",
-  "asset_archives_reused_from": "2026-09-23"
+  "asset_archives_reused_from": "2026-09-23",
+  "release": "2026-09-25-ranking-v5"
 }

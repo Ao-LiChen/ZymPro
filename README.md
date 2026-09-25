@@ -80,21 +80,21 @@ the full training output cache is generated locally instead of downloaded.
 python code/evaluate_ranking.py --device cuda:0
 ```
 
-This scores **6,118 reactions × four enzyme candidates** and writes
+This scores **5,255 reactions × four enzyme candidates** and writes
 `outputs/ranking_test/metrics.json` and per-candidate predictions. Each candidate
 is scored independently; the other candidates are used only for ranking metrics.
 
 | Metric | Checkpoint evaluation |
 | --- | ---: |
-| Top-1 | 64.96 |
-| MRR | 79.63 |
-| Hits@2 | 84.70 |
-| ROC-AUC | 81.51 |
-| PR-AUC | 62.93 |
-| BEDROC (α = 85) | 86.28 |
-| BEDROC (α = 20) | 76.96 |
-| EF (5%) | 3.28 |
-| EF (10%) | 3.10 |
+| Top-1 | 65.11 |
+| MRR | 79.80 |
+| Hits@2 | 85.16 |
+| ROC-AUC | 81.58 |
+| PR-AUC | 62.88 |
+| BEDROC (α = 85) | 86.60 |
+| BEDROC (α = 20) | 76.91 |
+| EF (5%) | 3.25 |
+| EF (10%) | 3.09 |
 
 Metrics other than enrichment factors are shown on a 0–100 scale.
 
