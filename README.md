@@ -2,9 +2,9 @@
 
 **Transition-Aware Generative Modeling of Enzymatic Reaction Processes**
 
-ZymPro combines enzyme–reactant interaction memory, transition-state residual
-diffusion, and an energy-supervised path Corrector. The learned transition-state
-representation supports enzyme compatibility ranking and full-product generation.
+ZymPro uses energy-based supervision from reaction paths to train Process-Corrected
+Residual Diffusion. Its generated transition states guide product generation, while
+TS-supervised representations support enzyme compatibility ranking.
 
 ## Framework
 
