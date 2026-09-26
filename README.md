@@ -8,7 +8,7 @@ TS-supervised representations support enzyme compatibility ranking.
 
 ## Framework
 
-[![ZymPro framework — manuscript Figure 3](figures/figure3.png)](figures/figure3.pdf)
+[![ZymPro framework — manuscript Figure 3](figures/framework-20260926.png)](figures/figure3.pdf)
 
 ## Repository
 
