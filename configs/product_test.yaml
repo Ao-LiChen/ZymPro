@@ -203,8 +203,6 @@ model:
   path_corrector_time_gate_final_bias: 0.0
   use_product_bond_diffusion: false
   load_additional_frozen_prefixes_from: []
-  load_product_bond_expected_step: 41472
-  load_product_bond_require_complete_prefix_load: true
 product:
   smiles_tokenizer: molecular_transformer
   smiles_target_mode: full_product
@@ -277,7 +275,6 @@ loss:
   lambda_product_smiles_copy_neg_bce: 0.0
   lambda_product_smiles_rc_bce: 0.0
 train:
-  disable_artifact_digests: true
   task: product_smiles
   frozen_eval_module_prefixes:
   - memory
@@ -356,11 +353,9 @@ train:
   early_stop_min_delta: 0.0
   skip_final_eval: true
   auto_resume: false
-  forbid_resume: true
   comment: Validation-only Product training bound to the fresh joint-e2e-v4 TS winner
     and its unique, complete Product-free DDIM25/K4 cache.
   wandb: false
-  require_formal_run_manifest: false
 ddp:
   backend: nccl
   find_unused_parameters: true

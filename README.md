@@ -2,40 +2,26 @@
 
 **Transition-Aware Generative Modeling of Enzymatic Reaction Processes**
 
-ZymPro uses energy-based supervision from reaction paths to train Process-Corrected
-Residual Diffusion. Its generated transition states guide product generation, while
-TS-supervised representations support enzyme compatibility ranking.
+ZymPro generates enzyme-conditioned transition states for product generation
+and uses TS-supervised representations for enzyme compatibility ranking.
 
-## Framework
+[![ZymPro framework](figures/framework-20260926.png)](figures/figure3.pdf)
 
-[![ZymPro framework — manuscript Figure 3](figures/framework-20260926.png)](figures/figure3.pdf)
+## Data and Model Weights
 
-## Repository
+Download the datasets, pretrained encoders and model weights from
+[Zenodo](https://zenodo.org/records/22892719).
 
-```text
-code/
-  train_ts.py              # Transition-state generator + process supervision
-  train_ranking.py         # Enzyme compatibility scorer
-  train_product.py         # Product SMILES pretraining / fine-tuning
-  evaluate_ranking.py      # All compatibility-table metrics
-  evaluate_product.py      # Canonical Top-1 / Top-3 / Top-5 exact match
-  prepare_reactant_features.py  # Uni-Mol2 feature preparation for training
-  zympro/                 # Models, data loaders, training and encoder code
-configs/                  # Fixed task configurations and SMILES vocabulary
-data/                     # Extract the separately distributed data here
-checkpoints/              # Extract the separately distributed weights here
-docs/                     # Asset and encoder documentation
-figures/                  # Current manuscript Figure 3
+Save all release files in `downloads/`, then run:
+
+```bash
+bash code/prepare_data.sh downloads
 ```
 
-Only ZymPro implementation and release documentation are tracked in Git. Data
-and checkpoints are distributed separately. Optimizer states and experiment
-outputs are omitted from the release.
+This joins the numbered parts and extracts the 12 archives into `data/` and
+`checkpoints/`. See [data layout and split sizes](data/README.md).
 
-## Environment
-
-The tested replay environment is **Linux, Python 3.10, PyTorch 2.1.0 / CUDA 12.1,
-NumPy 1.23.5 and RDKit 2022.03.5**. An NVIDIA GPU with BF16 support is recommended.
+## Installation
 
 ```bash
 git clone https://github.com/Ao-LiChen/ZymPro.git
@@ -44,151 +30,55 @@ conda env create -f environment.yml
 conda activate zympro
 ```
 
-Alternatively, install PyTorch 2.1.0 for CUDA 12.1 in a Python 3.10 environment,
-then run `pip install -r requirements.txt` and `pip install -e .`.
-Keep the pinned RDKit version when comparing canonical-SMILES exact match.
-All commands below run from the repository root.
+The environment uses Python 3.10, PyTorch 2.1.0 / CUDA 12.1 and RDKit 2022.03.5.
+Run the following commands from the repository root.
 
-## Data and pretrained weights
-
-The release archive contains the optimized UniZyme enzyme encoder, Uni-Mol2 84M reactant
-encoder, TS generator, compatibility scorer, product decoder and its pretraining
-initializer. It also contains the fixed splits, EC-stratified negative candidates,
-training reaction paths and energies, task-specific enzyme features, generated TS
-guidance, and the fixed reactant features needed by both downstream test sets.
-
-**The dataset is in an unpublished Zenodo draft; a public link will be added after publication.**
-See [dataset version and release status](docs/DATASET_VERSION.md) for split counts and availability.
-The repository itself does not contain the binary assets. Extract
-`zympro-complete-20260925.zip` into this directory. It is a standard ZIP64 archive.
-See [data layout](data/README.md) and [encoders](docs/ENCODERS.md).
-
-The release totals **42.57 GB in one ZIP archive**, including all six checkpoints.
-The exact size and contents are listed in the [asset manifest](docs/assets.json).
-
-Repeated reactants share one compressed NPZ object. Test features retain their
-numerical values, dtypes and atom ordering. Training reactant features are
-prepared from the supplied conformers and graphs using the Uni-Mol2 checkpoint;
-the full training output cache is generated locally instead of downloaded.
-
-## Evaluate the released models
-
-### Enzyme compatibility ranking
+## Evaluation
 
 ```bash
+# Enzyme compatibility ranking
 python code/evaluate_ranking.py --device cuda:0
-```
 
-This scores **5,255 reactions × four enzyme candidates** and writes
-`outputs/ranking_test/metrics.json` and per-candidate predictions. Each candidate
-is scored independently; the other candidates are used only for ranking metrics.
-
-| Metric | Checkpoint evaluation |
-| --- | ---: |
-| Top-1 | 65.11 |
-| MRR | 79.80 |
-| Hits@2 | 85.16 |
-| ROC-AUC | 81.58 |
-| PR-AUC | 62.88 |
-| BEDROC (α = 85) | 86.60 |
-| BEDROC (α = 20) | 76.91 |
-| EF (5%) | 3.25 |
-| EF (10%) | 3.09 |
-
-Metrics other than enrichment factors are shown on a 0–100 scale.
-
-### Full-product generation
-
-```bash
+# Product generation
 python code/evaluate_product.py --device cuda:0
-# Multi-GPU evaluation:
-torchrun --standalone --nproc_per_node=8 code/evaluate_product.py
 ```
 
-Evaluation uses the fixed **9,519-example** product-disjoint test set, beam size
-five, and canonical complete-product SMILES. The selected checkpoint gives
-**Top-1 53.17 / Top-3 67.22 / Top-5 72.44**.
-Predictions and metrics are saved under `outputs/product_test/`.
-For an independently computed summary of any saved prediction files:
-
-```bash
-python code/summarize_product.py --prediction-dir outputs/product_test
-```
+Predictions and metrics are saved in `outputs/ranking_test/` and
+`outputs/product_test/`.
 
 ## Training
 
-Prepare the missing reactant features once before training. This runs the frozen
-Uni-Mol2 encoder and reuses features already present in the test cache:
+Prepare reactant features once before training:
 
 ```bash
 pip install --no-build-isolation -r requirements-encoders.txt
 python code/prepare_reactant_features.py --device cuda:0
-# Prepare only one task, or inspect the workload without running the encoder:
-python code/prepare_reactant_features.py --task ts --dry-run
 ```
-
-Feature generation is resumable and shares identical reactants across tasks.
-The generated cache needs additional local disk space; the download size excludes
-these locally generated training features. Both downstream evaluation commands
-above work directly after extracting the compact bundle.
-
-### 1. Transition-state generator
 
 ```bash
 python code/train_ts.py --config configs/ts.yaml --device cuda:0
-# Distributed alternative:
-torchrun --standalone --nproc_per_node=8 code/train_ts.py --config configs/ts.yaml
-```
-
-The residual denoiser, interaction memory and Corrector are optimized jointly.
-The supplied reaction paths and energies provide training-only supervision.
-The configuration includes validation-based checkpoint selection, EMA and early
-stopping; checkpoints are written to `outputs/ts/`.
-
-### 2. Enzyme compatibility ranking
-
-```bash
 python code/train_ranking.py --config configs/ranking.yaml --device cuda:0
-```
-
-The TS generator and encoder features stay frozen. Training updates the pair
-scorer and TS readout from random initialization. The fixed validation split
-controls model selection and early stopping. Evaluation loads the released
-`checkpoints/ranking.pt` weights.
-
-### 3. Full-product generation
-
-```bash
 python code/train_product.py --config configs/product.yaml --device cuda:0
-# Distributed alternative:
-torchrun --standalone --nproc_per_node=8 code/train_product.py --config configs/product.yaml
 ```
 
-Fine-tuning starts from `checkpoints/product_pretrain.pt`, with the released TS
-branch frozen and the matching cached TS guidance. The unified reaction encoder
-and autoregressive decoder are trainable. To pretrain the product decoder from
-the optional USPTO data instead:
+Task settings and checkpoint paths are in `configs/`. Ranking and product training
+use the supplied TS checkpoint; product training starts from the supplied product
+pretraining weights. To use a newly trained TS model, set its checkpoint path in
+the task configs and regenerate product guidance:
 
 ```bash
-python code/train_product.py --config configs/product_pretrain.yaml --device cuda:0
+python code/build_ts_guidance.py --checkpoint outputs/ts/best.pt --output-dir outputs/ts_guidance
 ```
 
-To use newly trained weights, update the checkpoint paths in the task config.
-Regenerate TS guidance when replacing the TS generator:
-
-```bash
-python code/build_ts_guidance.py --checkpoint outputs/ts/best.pt --output-dir outputs/new_ts_guidance
-```
-
-Then set both `data.ts_guidance_cache_dir` and `product.ts_guide_cache_dir` in the
-product config to the new directory. This generator uses 25 DDIM steps, four
-candidates and geometry-only selection from enzyme/reactant inputs. Batch size
-affects the stochastic sampling sequence; the supplied cache fixes that sequence
-for evaluation. See [training and evaluation settings](docs/REPRODUCTION.md).
+Set `data.ts_guidance_cache_dir` and `product.ts_guide_cache_dir` in the product
+configs to that directory. Optional product pretraining uses
+`python code/train_product.py --config configs/product_pretrain.yaml`.
+For multi-GPU TS or product training, replace `python` with
+`torchrun --standalone --nproc_per_node=8` and omit `--device`.
 
 ## Acknowledgements
 
-Repository organization follows [UniZyme](https://github.com/Ao-LiChen/UniZyme).
-ZymPro uses the [Uni-Mol2](https://github.com/deepmodeling/Uni-Mol) reactant
-encoder and an ESM-C-based UniZyme enzyme encoder. The vendored Uni-Mol model
-files retain their upstream MIT copyright and license.
+This project builds on [UniZyme](https://github.com/Ao-LiChen/UniZyme),
+[Uni-Mol2](https://github.com/deepmodeling/Uni-Mol) and
+[ESM-C](https://github.com/evolutionaryscale/esm).
+Uni-Mol2 source files retain their upstream MIT license.

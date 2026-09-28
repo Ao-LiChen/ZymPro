@@ -1,87 +1,34 @@
-# Data and checkpoints
+# Data and Model Weights
 
-See [dataset version and release status](../docs/DATASET_VERSION.md) for the
-current split counts and companion archive availability.
-
-Download `zympro-complete-20260925.zip`, then extract it **into the repository root**.
-This single ZIP64 archive includes all datasets and model assets. Both downstream test sets have their required
-features included, with their original numerical values and dtypes.
-
-| Included content | Used by |
-| --- | --- |
-| `checkpoints` | Released models and product pretraining weights |
-| Records, splits, structures, energies and reaction paths | TS, ranking and product tasks |
-| Task-specific UniZyme features and TS guidance | TS and downstream tasks |
-| Test reactant features | Direct evaluation of both downstream checkpoints |
-| Raw reactant conformers and graphs | Preparing missing Uni-Mol2 features for training |
-| Ranking feature tables | Compatibility training and evaluation |
-| `uspto-pretraining` | Optional product-decoder pretraining from scratch |
-
-The download is 42.57 GB. The exact archive size is listed in
-[the asset manifest](../docs/assets.json). Allow space for the archive, extracted
-files, and any training features generated locally. Extract the archive into a fresh repository checkout.
-
-Expected layout:
-
-```text
-checkpoints/
-  unizyme_encoder.pt
-  unimol2_84m.pt
-  ts.pt
-  ranking.pt
-  product.pt
-  product_pretrain.pt
-data/
-  work_units.jsonl
-  splits/                 # Fixed task records, indices and negative candidates
-  features/
-    packed/               # Graphs/metadata plus fixed downstream-test Uni-Mol2 outputs
-    unimol_inputs/        # Full reactant conformers, atomic numbers and SMILES
-    molecule/             # TS-training coordinates
-    molecule_aligned/     # Downstream reactant coordinates
-    enzyme_pocket128/
-    enzyme_site32/
-    ts/
-  paths/                  # Training-only reaction-process supervision
-  product_ts_guidance/   # Generated TS distances from the released TS weights
-  ranking/
-    trainval/             # pooled/, set/, full/, enzyme_features/
-    test/
-  uspto_mit/              # Optional product-decoder pretraining data
-```
-
-The fixed reaction/work IDs are dataset indices, not server identities. Model
-features and scientific annotations are retained; server paths, run logs and
-optimizer copies are excluded. Products and reaction paths are supervision,
-not inference inputs to the compatibility scorer. Product evaluation uses
-the full canonical product SMILES and the supplied RDKit-compatible target cache.
-
-For exact table replay, use the provided task splits, negative-candidate manifest,
-task-specific enzyme features, TS guidance and checkpoint together. The ranking
-test cache has its own enzyme row ordering; do not merge it into the training
-cache by row number. The released loader joins by enzyme key.
-
-## Prepare training features
+Download all files from [Zenodo](https://zenodo.org/records/22892719) into
+`downloads/`, then run from the repository root:
 
 ```bash
-pip install --no-build-isolation -r requirements-encoders.txt
-python code/prepare_reactant_features.py --device cuda:0
+bash code/prepare_data.sh downloads
 ```
 
-Use `--task ts`, `--task ranking` or `--task product` to prepare a single task;
-`--split train val` selects splits and `--dry-run` reports the missing conformers.
-The default prepares all task splits. Identical reactants are encoded once and
-shared by work ID; existing evaluation features are preserved. Interrupted runs
-reuse completed objects. Output files go into `data/features/packed/generated/`.
+The 42.57 GB release contains 12 category ZIPs. Four ZIPs are divided into
+numbered `.zip.part001`, `.zip.part002`, ... files; the script joins these parts
+before extraction. Download the files once and keep them in the same directory.
 
-The optimized UniZyme enzyme checkpoint and task-specific enzyme caches are
-retained. Its inputs include ESM-C residue embeddings, structure coordinates and
-energy features. Uni-Mol2 encodes the reactants separately; energy values alone
-cannot replace either encoder's complete inputs.
+```text
+checkpoints/                 # TS, ranking, product, product pretraining and two encoders
+data/
+  work_units.jsonl
+  splits/                    # Records, split indices and ranking candidates
+  features/                  # Enzyme/reactant features, conformers and graphs
+  paths/                     # Reaction paths and energies for TS training
+  product_ts_guidance/        # Generated TS geometry for product generation
+  ranking/                   # Ranking training and test features
+  uspto_mit/                 # Product pretraining data
+```
 
-The dataset contains 5,255 ranking test groups and 9,519 product test reactions.
-TS generation uses 28,974 training, 3,141 validation and 3,142 test reactions.
+| Task | Train | Validation | Test |
+| --- | ---: | ---: | ---: |
+| Transition-state generation | 28,974 | 3,141 | 3,142 |
+| Enzyme compatibility ranking | 87,849 | 6,464 | 5,255 |
+| Product generation | 110,646 | 10,313 | 9,519 |
 
-Ranking split sizes are 87,849/6,464/5,255 groups with 178/84/75 distinct
-rules in train/validation/test. The rule exclusion lists and retained-split
-counts are documented in `docs/ranking_split_update.json`.
+The released features support downstream evaluation directly. Before training,
+run `code/prepare_reactant_features.py` to generate the remaining reactant
+features. Enzyme features and product TS guidance are included.

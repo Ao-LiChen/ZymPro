@@ -104,71 +104,6 @@ def rank0_print(rank: int, text: str) -> None:
         print(text, flush=True)
 
 
-def ts_geometry_quality_census(
-    dataset: Q15Stage1Dataset,
-    indices: list[int],
-    weights: dict[str, float],
-) -> dict[str, Any]:
-    """Count the three path-quality categories without loading feature tensors."""
-    categories = (
-        "validation_passed",
-        "single_peak_selected_local_max",
-        "engineering_only_weak",
-    )
-    counts = {key: 0 for key in categories}
-    for index in indices:
-        row = dataset.records[int(index)]
-        metadata: dict[str, Any] = {}
-        metadata_path = dataset.ts_feature_dir / f"{int(row['work_id'])}.json"
-        if metadata_path.is_file():
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            except Exception:
-                metadata = {}
-        validation_passed = bool(
-            metadata.get(
-                "validation_passed",
-                row.get("validation_passed", False),
-            )
-        )
-        single_peak = bool(
-            metadata.get(
-                "energy_single_peak",
-                row.get("energy_single_peak", False),
-            )
-        )
-        selected_local_max = bool(
-            metadata.get(
-                "selected_is_local_max",
-                row.get("selected_is_local_max", False),
-            )
-        )
-        if validation_passed:
-            category = "validation_passed"
-        elif single_peak and selected_local_max:
-            category = "single_peak_selected_local_max"
-        else:
-            category = "engineering_only_weak"
-        counts[category] += 1
-    total = sum(counts.values())
-    rows = {
-        key: {
-            "count": int(counts[key]),
-            "fraction": float(counts[key] / max(total, 1)),
-            "weight": float(weights[key]),
-            "effective_weighted_count": float(counts[key] * weights[key]),
-        }
-        for key in categories
-    }
-    return {
-        "total_count": int(total),
-        "effective_weighted_sample_count": float(
-            sum(counts[key] * weights[key] for key in categories)
-        ),
-        "categories": rows,
-    }
-
-
 def to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     out = {}
     for key, value in batch.items():
@@ -7118,17 +7053,6 @@ def main() -> int:
         splits = {"train": list(range(min(n, len(dataset)))), "val": list(range(min(n, len(dataset)))), "test": list(range(min(n, len(dataset))))}
     else:
         splits = split_indices_for_dataset(dataset, cfg, seed)
-    if rank == 0 and use_memres_path_weights:
-        quality_census = ts_geometry_quality_census(
-            dataset,
-            list(splits["train"]),
-            dict(data_cfg["ts_geometry_quality_weights"]),
-        )
-        print(
-            "startup: ts_geometry_quality_census="
-            + json.dumps(quality_census, sort_keys=True),
-            flush=True,
-        )
     expected_split_counts = dict(
         (cfg.get("formal", {}) or {}).get("expected_split_counts")
         or train_cfg.get("expected_split_counts")

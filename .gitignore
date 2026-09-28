@@ -7,6 +7,7 @@ __pycache__/
 .env.*
 outputs/
 checkpoints/
+downloads/
 data/*
 !data/README.md
 *.pt
@@ -16,6 +17,7 @@ data/*
 *.npy
 *.lmdb/
 *.zip
+*.zip.part*
 *.tar*
 *.log
 wandb/

@@ -118,7 +118,6 @@ loss:
   lambda_product_smiles_copy_neg_bce: 0.0
   lambda_product_smiles_rc_bce: 0.0
 train:
-  disable_artifact_digests: true
   task: product_smiles
   output_dir: outputs/uspto_pretrain
   require_allenzyme_features: false
@@ -187,7 +186,6 @@ train:
   early_stop_min_delta: 5.0e-05
   skip_final_eval: true
   auto_resume: false
-  forbid_resume: false
   resume_load_optimizer: true
   resume_skip_optimizer_on_mismatch: false
   reset_early_stop_on_resume: false

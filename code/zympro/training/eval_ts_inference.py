@@ -491,17 +491,6 @@ def load_config(path: Path) -> dict[str, Any]:
         return yaml.safe_load(handle)
 
 
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def classical_mds(distance: np.ndarray, eps: float = 1e-8) -> np.ndarray:
     """Recover 3D coordinates from a distance matrix with classical MDS."""
     d = np.asarray(distance, dtype=np.float64)
@@ -3399,10 +3388,8 @@ def main() -> int:
         buckets[f"tier/{tier}"] = [r for r in rows if str(r.get("ts_validation_tier", "missing")) == tier]
     summary: dict[str, Any] = {
         "config": str(args.config),
-        "config_sha256": file_sha256(args.config),
         "run_dir": str(args.run_dir),
         "checkpoint": str(args.checkpoint),
-        "checkpoint_sha256": file_sha256(args.checkpoint),
         "checkpoint_step": int(ckpt.get("step", -1)),
         "split": args.split,
         "allowed_validation_tiers": allowed_tiers,
