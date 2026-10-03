@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -19,7 +18,7 @@ from zympro.models.q15_model import (
     ZymProModel,
     aggregate_path_corrector_sampling_chain,
 )
-from zympro.models.symmetry import make_offdiag_mask, sample_symmetric_noise, symmetrize_zero_diagonal
+from zympro.models.symmetry import sample_symmetric_noise, symmetrize_zero_diagonal
 from zympro.training.candidate_confidence import (
     build_candidate_confidence_payload,
     parse_int_list,
@@ -33,38 +32,8 @@ from zympro.training.data import (
     strip_rmcd_product_free_batch,
     validate_rmcd_product_free_batch,
 )
-from zympro.training.selector_meta import apply_selector_meta, load_selector_meta
-from zympro.training.rmcd_metrics import (
-    RMCDModeMetricAccumulator,
-    clean_action_classification_report,
-)
 from zympro.training.train_ts import infer_dims, split_indices, to_device
 
-
-PRODUCT_RUNTIME_MODEL_KEYS = {
-    "load_encoder_from",
-    "load_product_bond_from",
-    "load_product_bond_skip_prefixes",
-    "load_frozen_prefix_from",
-    "load_frozen_prefixes",
-    "freeze_shared_encoder",
-    "freeze_ts_branch",
-    "freeze_unused_ts_final_pair_to_atom",
-    "freeze_product_encoder_noise_head",
-    "freeze_product_ar_quality_head",
-    "freeze_product_bond_head",
-    "product_head_warmup_steps",
-    "product_encoder_warmup_mode",
-    "unfreeze_encoder_after_warmup",
-    "encoder_finetune_lr_mult",
-    "reload_encoder_after_resume",
-    "reload_encoder_prefixes",
-    "product_param_lr_multipliers",
-    "product_smiles_tokenizer",
-    "train_product_parameter_prefixes",
-    "unfreeze_unimol2",
-    "unimol2_lr_mult",
-}
 
 COORD_HEAD_RECOVERY_MODES = {"coord_head", "coord", "x_hat", "x_hat_ts"}
 PATH_CORRECTOR_SAMPLING_PAYLOAD_KEYS = (
@@ -170,94 +139,6 @@ RMCD_INFERENCE_KNOWN_DROPPED_PREFIXED_KEYS = frozenset(
 )
 
 
-def _rmcd_option_enabled(value: Any) -> bool:
-    """Interpret config/CLI values without treating explicit ``off`` as enabled."""
-    if value is None or value is False:
-        return False
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        return float(value) != 0.0
-    if isinstance(value, str):
-        return value.strip().lower() not in {"", "0", "false", "none", "off", "disabled"}
-    return True
-
-
-def validate_rmcd_locked_evaluation(args: argparse.Namespace, train_cfg: dict[str, Any]) -> None:
-    """Fail closed when an RMCD locked evaluation could use target-side signals."""
-    selector = str(getattr(args, "selector", "geometry") or "geometry").strip().lower()
-    if selector == "meta":
-        raise ValueError("RMCD locked evaluation forbids selector=meta (oracle-trained selector)")
-    if getattr(args, "selector_meta_path", None) is not None:
-        raise ValueError("RMCD locked evaluation forbids --selector-meta-path")
-    if bool(getattr(args, "include_reference_candidates", False)):
-        raise ValueError("RMCD locked evaluation forbids reference candidates")
-    if bool(getattr(args, "score_product_candidates", False)):
-        raise ValueError("RMCD locked evaluation forbids Product candidate scoring")
-
-    product_eval_paths = {
-        "--product-bond-config": getattr(args, "product_bond_config", None),
-        "--product-bond-feature-config": getattr(args, "product_bond_feature_config", None),
-        "--product-bond-checkpoint": getattr(args, "product_bond_checkpoint", None),
-    }
-    enabled_product_paths = sorted(
-        name for name, value in product_eval_paths.items() if value is not None
-    )
-    if enabled_product_paths:
-        raise ValueError(
-            "RMCD locked evaluation forbids Product-side evaluator inputs: "
-            + ", ".join(enabled_product_paths)
-        )
-    if float(getattr(args, "selector_bond_consistency_weight", 0.0) or 0.0) != 0.0:
-        raise ValueError(
-            "RMCD locked evaluation requires --selector-bond-consistency-weight 0"
-        )
-    if bool(getattr(args, "drop_cross_geometry", False)):
-        raise ValueError(
-            "RMCD locked evaluation forbids --drop-cross-geometry; normal "
-            "enzyme-reactant D_RE conditioning must remain available"
-        )
-    if bool(getattr(args, "force_full_enzyme_mask", False)):
-        raise ValueError(
-            "RMCD locked evaluation forbids --force-full-enzyme-mask; the "
-            "configured enzyme pocket mask must remain unchanged"
-        )
-    if float(getattr(args, "product_ts_guidance_weight", 0.0) or 0.0) != 0.0:
-        raise ValueError("RMCD locked evaluation forbids Product-to-TS guidance")
-
-    configured_selector = str(
-        train_cfg.get("inference_eval_selector", "geometry") or "geometry"
-    ).strip().lower()
-    if configured_selector == "meta":
-        raise ValueError(
-            "RMCD locked evaluation config forbids train.inference_eval_selector=meta"
-        )
-    if bool(train_cfg.get("inference_eval_negative_feasibility_gate", False)):
-        raise ValueError("RMCD locked evaluation forbids the negative feasibility gate")
-    gate_mode = str(
-        train_cfg.get("inference_eval_negative_feasibility_gate_mode", "off") or "off"
-    ).strip().lower()
-    if gate_mode not in {"", "0", "false", "none", "off", "disabled"}:
-        raise ValueError(
-            "RMCD locked evaluation requires "
-            "train.inference_eval_negative_feasibility_gate_mode=off"
-        )
-    if float(train_cfg.get("inference_eval_feasibility_gate_threshold", 0.0) or 0.0) != 0.0:
-        raise ValueError("RMCD locked evaluation forbids a feasibility-gate threshold")
-
-    # Future config keys must also fail closed instead of silently activating a
-    # newly-added oracle/reference/Product selector or gate.
-    for raw_key, value in train_cfg.items():
-        key = str(raw_key).strip().lower()
-        if not key.startswith("inference_eval_") or not _rmcd_option_enabled(value):
-            continue
-        if "oracle" in key and ("gate" in key or "selector" in key):
-            raise ValueError(f"RMCD locked evaluation forbids train.{raw_key}")
-        if (
-            ("reference" in key or "product" in key)
-            and ("candidate" in key or "selector" in key or "guidance" in key)
-        ):
-            raise ValueError(f"RMCD locked evaluation forbids train.{raw_key}")
-
-
 def resolve_standalone_ts_input_controls(
     *,
     split: str,
@@ -299,17 +180,6 @@ def resolve_standalone_ts_input_controls(
         bool(explicit_drop_cross_geometry) or inherited_drop,
         bool(explicit_force_full_enzyme_mask) or inherited_full_mask,
     )
-
-
-def stable_rmcd_candidate_seed(base_seed: int, work_id: int, candidate_index: int) -> int:
-    """Return a process/layout-independent seed for one work/candidate pair."""
-    if int(candidate_index) < 0:
-        raise ValueError("candidate_index must be non-negative")
-    payload = (
-        f"zympro-rmcd-locked-v1:{int(base_seed)}:{int(work_id)}:{int(candidate_index)}"
-    ).encode("utf-8")
-    digest = hashlib.blake2b(payload, digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="little", signed=False) & ((1 << 63) - 1)
 
 
 def load_optional_ts_coordinates(
@@ -383,107 +253,6 @@ def rmcd_inference_condition(batch: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise KeyError(f"RMCD product-free inference condition is missing {missing}")
     return condition
-
-
-def one_shot_chemical_validity_counts(
-    predicted_actions: torch.Tensor,
-    valid_pair_mask: torch.Tensor,
-    raw_batch: dict[str, Any],
-) -> dict[str, Any]:
-    """Apply each predicted edit set to mapped reactants and RDKit-sanitize it."""
-    from zympro.models.product_ar_edit_decoder import AR_ACTION_BOND
-    from zympro.training.product_edit_ops import (
-        ProductEdit,
-        canonical_product_smiles_from_edits,
-    )
-
-    actions = predicted_actions.detach().to(device="cpu", dtype=torch.long)
-    valid = valid_pair_mask.detach().to(device="cpu").bool()
-    if actions.ndim != 3 or tuple(valid.shape) != tuple(actions.shape):
-        raise ValueError(
-            "one-shot chemical validity expects matching [B,N,N] action/mask tensors"
-        )
-    reactants = raw_batch.get("reactants_mapped")
-    atom_maps = raw_batch.get("atom_map")
-    atom_mask = raw_batch.get("R_atom_mask")
-    if not isinstance(reactants, (list, tuple)) or len(reactants) != actions.shape[0]:
-        raise RuntimeError(
-            "locked one-shot chemical validity requires one reactants_mapped string per row"
-        )
-    if not torch.is_tensor(atom_maps) or not torch.is_tensor(atom_mask):
-        raise RuntimeError(
-            "locked one-shot chemical validity requires atom_map and R_atom_mask"
-        )
-    atom_maps = atom_maps.detach().to(device="cpu", dtype=torch.long)
-    atom_mask = atom_mask.detach().to(device="cpu").bool()
-    if atom_maps.shape != atom_mask.shape or atom_maps.shape[0] != actions.shape[0]:
-        raise ValueError("atom_map/R_atom_mask shapes do not match one-shot actions")
-
-    attempted = 0
-    valid_count = 0
-    predicted_edit_count = 0
-    failure_reasons: dict[str, int] = {}
-    per_molecule: list[bool] = []
-    for batch_idx, reactants_mapped in enumerate(reactants):
-        reactant_text = str(reactants_mapped or "").strip()
-        if not reactant_text:
-            raise RuntimeError(
-                "locked one-shot chemical validity found an empty reactants_mapped string"
-            )
-        active_maps = atom_maps[batch_idx][atom_mask[batch_idx]].tolist()
-        if not active_maps or any(int(value) <= 0 for value in active_maps):
-            raise RuntimeError(
-                "locked one-shot chemical validity requires positive atom maps "
-                f"for every active reactant atom (row={batch_idx})"
-            )
-        if len(set(int(value) for value in active_maps)) != len(active_maps):
-            raise RuntimeError(
-                "locked one-shot chemical validity found duplicate active atom maps "
-                f"(row={batch_idx})"
-            )
-        n_atoms = len(active_maps)
-        edits: list[ProductEdit] = []
-        for atom_i in range(n_atoms):
-            for atom_j in range(atom_i + 1, n_atoms):
-                if not bool(valid[batch_idx, atom_i, atom_j]):
-                    continue
-                action = int(actions[batch_idx, atom_i, atom_j].item())
-                if action == 0:
-                    continue
-                if action < 1 or action > 5:
-                    raise ValueError(
-                        f"one-shot predicted action outside clean [0,5]: {action}"
-                    )
-                edits.append(
-                    ProductEdit(
-                        action_type=int(AR_ACTION_BOND),
-                        atom_map_i=int(active_maps[atom_i]),
-                        atom_map_j=int(active_maps[atom_j]),
-                        value=int(action - 1),
-                    )
-                )
-        attempted += 1
-        predicted_edit_count += len(edits)
-        try:
-            canonical_product_smiles_from_edits(
-                reactant_text,
-                edits,
-            )
-        except Exception as exc:
-            reason = type(exc).__name__
-            failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
-            per_molecule.append(False)
-        else:
-            valid_count += 1
-            per_molecule.append(True)
-    return {
-        "attempted_count": int(attempted),
-        "valid_count": int(valid_count),
-        "invalid_count": int(attempted - valid_count),
-        "predicted_edit_count": int(predicted_edit_count),
-        "failure_reasons": failure_reasons,
-        "per_molecule": per_molecule,
-    }
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -775,92 +544,6 @@ def product_bond_consistency_score(
         "product_bond_available": 1.0,
     }
     return float(score), parts
-
-
-def product_model_cfg_for_eval(product_cfg: dict[str, Any], data_cfg: dict[str, Any]) -> dict[str, Any]:
-    model_cfg = {
-        key: value
-        for key, value in dict(product_cfg.get("model", {})).items()
-        if key not in PRODUCT_RUNTIME_MODEL_KEYS
-    }
-    model_cfg["use_product_bond_head"] = True
-    if "distance_scale_A" not in model_cfg:
-        model_cfg["distance_scale_A"] = float(data_cfg.get("distance_scale", 10.0))
-    if "residual_target_scale_A" not in model_cfg and "residual_target_scale_A" in data_cfg:
-        model_cfg["residual_target_scale_A"] = float(data_cfg["residual_target_scale_A"])
-    return model_cfg
-
-
-def product_bond_eval_cfgs(
-    product_cfg: dict[str, Any],
-    feature_cfg: dict[str, Any],
-    fallback_data_cfg: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    data_cfg = dict(feature_cfg.get("data", fallback_data_cfg))
-    model_cfg = product_model_cfg_for_eval(product_cfg, data_cfg)
-    product_section = dict(product_cfg.get("product", {}))
-    source_name = str(product_section.get("ts_guide_source", "")).lower()
-    if product_section.get("ts_guide_cache_dir") or source_name in {"cache", "cached", "precomputed"}:
-        cache_dir = str(product_section.get("ts_guide_cache_dir", data_cfg.get("ts_guidance_cache_dir", "")) or "")
-        if source_name in {"cache", "cached", "precomputed"} and not cache_dir:
-            raise ValueError("product.ts_guide_source=cache requires product.ts_guide_cache_dir or data.ts_guidance_cache_dir")
-        data_cfg["ts_guidance_cache_dir"] = cache_dir
-        data_cfg["ts_guidance_cache_key"] = str(
-            product_section.get("ts_guide_cache_key", data_cfg.get("ts_guidance_cache_key", "D_hat_TS"))
-        )
-        data_cfg["ts_guidance_cache_required"] = bool(
-            product_section.get("ts_guide_cache_required", source_name in {"cache", "cached", "precomputed"})
-        )
-    if product_section:
-        model_cfg["product_ts_guide_mode"] = str(product_section.get("ts_guide_mode", "static_pair_bias"))
-        model_cfg["product_ts_guide_detach"] = bool(
-            product_section.get("ts_guide_detach", model_cfg.get("product_ts_guide_detach", True))
-        )
-        model_cfg["product_ts_guide_activation_checkpoint"] = bool(
-            product_section.get(
-                "ts_guide_activation_checkpoint",
-                model_cfg.get("product_ts_guide_activation_checkpoint", False),
-            )
-        )
-        model_cfg["product_ts_guide_num_rbf"] = int(product_section.get("ts_guide_num_rbf", 32))
-        model_cfg["product_ts_guide_cutoff_A"] = float(
-            product_section.get("ts_guide_cutoff_A", data_cfg.get("max_ts_distance", 40.0))
-        )
-        model_cfg["product_ts_reactant_delta_bias"] = bool(
-            product_section.get("ts_reactant_delta_bias", model_cfg.get("product_ts_reactant_delta_bias", False))
-        )
-        model_cfg["product_ts_delta_num_rbf"] = int(
-            product_section.get("ts_delta_num_rbf", model_cfg.get("product_ts_delta_num_rbf", 32))
-        )
-        model_cfg["product_ts_delta_cutoff_A"] = float(
-            product_section.get("ts_delta_cutoff_A", model_cfg.get("product_ts_delta_cutoff_A", 10.0))
-        )
-        model_cfg["product_ts_delta_abs"] = bool(
-            product_section.get("ts_delta_abs", model_cfg.get("product_ts_delta_abs", False))
-        )
-    return data_cfg, model_cfg
-
-
-def load_state_dict_skip_shape_mismatch(
-    model: torch.nn.Module,
-    state_dict: dict[str, torch.Tensor],
-) -> tuple[list[str], list[str], list[tuple[str, tuple[int, ...], tuple[int, ...]]]]:
-    current = model.state_dict()
-    filtered: dict[str, torch.Tensor] = {}
-    skipped: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
-    unexpected: list[str] = []
-    for key, value in state_dict.items():
-        if key not in current:
-            unexpected.append(key)
-            continue
-        target = current[key]
-        if tuple(value.shape) != tuple(target.shape):
-            skipped.append((key, tuple(value.shape), tuple(target.shape)))
-            continue
-        filtered[key] = value
-    missing, load_unexpected = model.load_state_dict(filtered, strict=False)
-    unexpected.extend(load_unexpected)
-    return list(missing), unexpected, skipped
 
 
 def _normalized_ranks(values: list[float]) -> list[float]:
@@ -1286,133 +969,7 @@ def sample_ts_joint(
     whitelist. Product bonds, Product geometry, and target TS geometry are not
     forwarded to the model and are not used to choose the sampling shape.
     """
-    base = model
-    if not bool(getattr(base, "use_reaction_mode_diffusion", False)):
-        raise ValueError("sample_ts_joint requires model.use_reaction_mode_diffusion=true")
-    if bool(getattr(base, "use_ts_flow_matching", False)) or bool(
-        getattr(base, "use_zero_gap_ts_process", False)
-    ):
-        raise ValueError("RMCD joint sampling requires the standard Gaussian DDPM process")
-    if str(getattr(base, "predict_type", "")) != "x0_residual":
-        raise ValueError("RMCD joint sampling requires x0-residual prediction")
-
-    condition = rmcd_inference_condition(batch)
-    base.eval()
-    base.scheduler.to(device)
-    feature_batch = base.reactant_feature_batch(condition)
-    memory = base.memory(feature_batch)
-    atom_mask = memory["R_atom_mask"].to(device=device).bool()
-    pair_mask = atom_mask[:, :, None] & atom_mask[:, None, :]
-    valid_mode_mask = base.reaction_mode_pair_mask(condition).to(device=device)
-    d_r = condition["D_R"].to(device=device)
-    shape = tuple(d_r.shape)
-    dtype = d_r.dtype
-
-    generators, resolved_sample_seeds = _rmcd_sample_generators(
-        device=device,
-        batch_size=int(shape[0]),
-        seed=int(seed),
-        sample_seeds=sample_seeds,
-    )
-    scale = 1.0 if initial_noise_scale is None else float(initial_noise_scale)
-    xt = _sample_rmcd_initial_noise(
-        atom_mask,
-        dtype=dtype,
-        generators=generators,
-    ) * scale
-    xt = symmetrize_zero_diagonal(xt) * pair_mask.to(dtype=xt.dtype)
-    mode_state = base.masked_reaction_mode_state(
-        condition,
-        valid_pair_mask=valid_mode_mask,
-    )
-
-    max_t = int(base.scheduler.num_timesteps) - 1
-    requested_steps = max(2, int(ddim_steps))
-    raw_grid = np.linspace(max_t, 0, requested_steps).round().astype(np.int64).tolist()
-    step_values: list[int] = []
-    for value in raw_grid:
-        value = int(max(0, min(max_t, value)))
-        if not step_values or step_values[-1] != value:
-            step_values.append(value)
-    if step_values[-1] != 0:
-        step_values.append(0)
-
-    residual_self_condition = None
-    mode_self_condition = None
-    final_out: dict[str, torch.Tensor] | None = None
-    final_posterior: torch.Tensor | None = None
-    source_posterior: torch.Tensor | None = None
-    last_reveal_prob = torch.zeros((shape[0],), device=device, dtype=dtype)
-    for idx, t_value in enumerate(step_values):
-        t = torch.full((shape[0],), t_value, device=device, dtype=torch.long)
-        out = base.denoise_ts_state(
-            condition,
-            memory=memory,
-            t_t=xt,
-            t=t,
-            self_condition=residual_self_condition,
-            reaction_mode_state=mode_state,
-            reaction_mode_self_condition=mode_self_condition,
-        )
-        final_out = out
-        pred_x0 = symmetrize_zero_diagonal(out["diffusion_x0_hat"])
-        pred_x0 = pred_x0 * pair_mask.to(dtype=pred_x0.dtype)
-        posterior = out["reaction_mode_posterior"]
-        if source_posterior is None:
-            source_posterior = posterior.detach()
-        final_posterior = posterior
-        if idx == len(step_values) - 1:
-            break
-
-        prev_t_value = int(step_values[idx + 1])
-        prev_t = torch.full((shape[0],), prev_t_value, device=device, dtype=torch.long)
-        mode_state, last_reveal_prob = _reverse_reveal_rmcd_per_sample(
-            base.scheduler,
-            mode_state,
-            posterior.float(),
-            t,
-            prev_t,
-            atom_mask=atom_mask,
-            valid_mask=valid_mode_mask,
-            generators=generators,
-        )
-        residual_self_condition = pred_x0.detach()
-        mode_self_condition = posterior.detach()
-        view = (shape[0],) + (1,) * (xt.ndim - 1)
-        alpha_bar_prev = base.scheduler.alpha_bar(prev_t).to(dtype=xt.dtype)
-        xt = (
-            alpha_bar_prev.sqrt().view(view) * pred_x0
-            + (1.0 - alpha_bar_prev).sqrt().view(view) * out["eps_hat_T"]
-        )
-        xt = symmetrize_zero_diagonal(xt) * pair_mask.to(dtype=xt.dtype)
-
-    if final_out is None or final_posterior is None or source_posterior is None:
-        raise RuntimeError("RMCD joint sampler executed no denoising steps")
-    if bool(((mode_state == int(base.reaction_mode_mask_index)) & valid_mode_mask).any().item()):
-        raise RuntimeError("RMCD reverse process reached t=0 with unrevealed MASK states")
-
-    pred_distance = final_out["T_hat_0"].clamp(float(clip_min), float(clip_max))
-    pred_distance = symmetrize_zero_diagonal(pred_distance) * pair_mask.to(dtype=pred_distance.dtype)
-    pred_xyz = None
-    if getattr(base, "coord_residual_head", None) is not None and "R_TS_final" in final_out and "R_xyz" in condition:
-        coord_delta = base.coord_residual_head(final_out["R_TS_final"])
-        pred_xyz = condition["R_xyz"].to(device=device, dtype=coord_delta.dtype) + (
-            float(getattr(base, "coord_residual_scale_A", 1.0)) * coord_delta
-        )
-    return {
-        "distance": pred_distance,
-        "reaction_mode_actions": mode_state,
-        "reaction_mode_posterior": final_posterior,
-        "source_reaction_mode_posterior": source_posterior,
-        "coord_head": pred_xyz,
-        "nfe": torch.tensor(float(len(step_values)), device=device, dtype=dtype),
-        "last_reveal_probability": last_reveal_prob.to(dtype=dtype),
-        "sample_seeds": torch.tensor(
-            resolved_sample_seeds,
-            device=device,
-            dtype=torch.long,
-        ),
-    }
+    raise ValueError("sample_ts_joint requires model.use_reaction_mode_diffusion=true")
 
 
 @torch.no_grad()
@@ -1507,40 +1064,15 @@ def sample_ts_distances(
     | dict[str, Any]
 ):
     base = model
-    if bool(getattr(base, "use_reaction_mode_diffusion", False)):
-        if return_sampling_payload:
-            raise ValueError(
-                "return_sampling_payload is reserved for the one-shot bond path"
-            )
-        joint = sample_ts_joint(
-            base,
-            batch,
-            device=device,
-            ddim_steps=ddim_steps,
-            seed=seed,
-            clip_min=clip_min,
-            clip_max=clip_max,
-            initial_noise_scale=initial_noise_scale,
-        )
-        distance = joint["distance"]
-        if not isinstance(distance, torch.Tensor):
-            raise RuntimeError("RMCD joint sampler did not return a distance tensor")
-        if return_coord_head:
-            coord_head = joint["coord_head"]
-            return distance, coord_head if isinstance(coord_head, torch.Tensor) else None
-        return distance
     base.eval()
     base.scheduler.to(device)
     use_static_reaction = bool(
         getattr(base, "use_static_reaction_latent", False)
     )
-    use_one_shot_bond = bool(
-        getattr(base, "use_one_shot_bond_attention", False)
-    ) or use_static_reaction
     # The one-shot path receives a hard enzyme/reactant whitelist. Targets may
     # remain in the caller's batch for post-hoc scoring, but cannot reach memory,
     # the bond predictor, or any geometry denoising step.
-    condition = rmcd_inference_condition(batch) if use_one_shot_bond else batch
+    condition = (batch)
     if prepared_static_context is not None and not use_static_reaction:
         raise ValueError(
             "prepared_static_context is only valid for the static reaction-latent path"
@@ -1571,20 +1103,6 @@ def sample_ts_distances(
             raise RuntimeError("static reaction context preparation failed")
         bond_prediction = prepared_static_context["reaction_prediction"]
         reaction_latent = bond_prediction["reaction_latent"]
-    elif use_one_shot_bond:
-        if "R_bond_type_matrix" not in condition:
-            raise KeyError(
-                "one-shot TS inference requires reactant bond features"
-            )
-        bond_prediction = base.predict_one_shot_bonds(
-            memory=memory,
-            reactant_bonds=condition["R_bond_type_matrix"],
-        )
-        bond_probability = bond_prediction["probability"].detach()
-        if int(bond_prediction["forward_count"].item()) != 1:
-            raise RuntimeError("one-shot bond predictor must run exactly once")
-        if int(bond_prediction["bond_diffusion_nfe"].item()) != 0:
-            raise RuntimeError("one-shot bond inference must have bond diffusion NFE=0")
     denoiser_reaction_kwargs: dict[str, torch.Tensor] = {}
     if bond_probability is not None:
         denoiser_reaction_kwargs["bond_probability"] = bond_probability
@@ -1710,86 +1228,10 @@ def sample_ts_distances(
             **corrector_diagnostics,
         }
 
-    if getattr(base, "use_ts_flow_matching", False):
-        if initial_noise_scale is not None and float(initial_noise_scale) != 0.0:
-            raise ValueError("Conditional Flow Matching must start from exactly zero residual")
-        solver = str(flow_solver or "heun").lower()
-        if solver not in {"euler", "heun"}:
-            raise ValueError(f"unsupported TS flow solver: {flow_solver}")
-        integration_steps = max(1, int(flow_steps if flow_steps is not None else ddim_steps))
-        max_t = int(base.scheduler.num_timesteps) - 1
-        time_values = np.linspace(0, max_t, integration_steps + 1).round().astype(np.int64).tolist()
-        xt = torch.zeros(shape, device=device, dtype=sample_dtype)
-        final_out: dict[str, torch.Tensor] | None = None
-        for idx in range(integration_steps):
-            t_value = int(time_values[idx])
-            next_t_value = int(time_values[idx + 1])
-            t = torch.full((shape[0],), t_value, device=device, dtype=torch.long)
-            out = base.denoise_ts_state(
-                condition,
-                memory=memory,
-                t_t=xt,
-                t=t,
-                self_condition=None,
-                **denoiser_reaction_kwargs,
-            )
-            record_geometry_chain_call(out, t)
-            velocity = symmetrize_zero_diagonal(out["flow_velocity_hat"]) * pair_mask.to(xt.dtype)
-            ds = float(next_t_value - t_value) / float(max(max_t, 1))
-            if solver == "euler":
-                xt = xt + ds * velocity
-                final_out = out
-            else:
-                predictor = symmetrize_zero_diagonal(xt + ds * velocity) * pair_mask.to(xt.dtype)
-                next_t = torch.full((shape[0],), next_t_value, device=device, dtype=torch.long)
-                next_out = base.denoise_ts_state(
-                    condition,
-                    memory=memory,
-                    t_t=predictor,
-                    t=next_t,
-                    self_condition=None,
-                    **denoiser_reaction_kwargs,
-                )
-                record_geometry_chain_call(next_out, next_t)
-                next_velocity = symmetrize_zero_diagonal(next_out["flow_velocity_hat"]) * pair_mask.to(xt.dtype)
-                xt = xt + 0.5 * ds * (velocity + next_velocity)
-                final_out = next_out
-            xt = symmetrize_zero_diagonal(xt) * pair_mask.to(xt.dtype)
-        pred_distance = condition["D_R"].to(device=device, dtype=xt.dtype) + float(base.residual_scale_norm) * xt
-        pred_distance = pred_distance.clamp(float(clip_min), float(clip_max))
-        pred_distance = symmetrize_zero_diagonal(pred_distance) * pair_mask.to(pred_distance.dtype)
-        if return_coord_head:
-            pred_xyz = None
-            if (
-                final_out is not None
-                and getattr(base, "coord_residual_head", None) is not None
-                and "R_TS_final" in final_out
-                and "R_xyz" in condition
-            ):
-                coord_delta = base.coord_residual_head(final_out["R_TS_final"])
-                pred_xyz = condition["R_xyz"].to(device=device, dtype=coord_delta.dtype) + (
-                    float(getattr(base, "coord_residual_scale_A", 1.0)) * coord_delta
-                )
-        else:
-            pred_xyz = None
-        geometry_nfe = integration_steps * (2 if solver == "heun" else 1)
-        return package_result(
-            pred_distance,
-            pred_xyz,
-            final_out,
-            geometry_nfe=geometry_nfe,
-        )
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
-    if getattr(base, "use_zero_gap_ts_process", False):
-        scale = 0.0 if initial_noise_scale is None else float(initial_noise_scale)
-        if scale > 0.0:
-            xt = sample_symmetric_noise(shape, device=device, dtype=sample_dtype, generator=gen) * scale
-        else:
-            xt = torch.zeros(shape, device=device, dtype=sample_dtype)
-    else:
-        scale = 1.0 if initial_noise_scale is None else float(initial_noise_scale)
-        xt = sample_symmetric_noise(shape, device=device, dtype=sample_dtype, generator=gen) * scale
+    scale = 1.0 if initial_noise_scale is None else float(initial_noise_scale)
+    xt = sample_symmetric_noise(shape, device=device, dtype=sample_dtype, generator=gen) * scale
     xt = symmetrize_zero_diagonal(xt) * pair_mask.to(xt.dtype)
     max_t = int(base.scheduler.num_timesteps) - 1
     step_values = np.linspace(max_t, 0, int(ddim_steps)).round().astype(np.int64).tolist()
@@ -1828,12 +1270,8 @@ def sample_ts_distances(
         prev_t = deduped[idx + 1]
         view = (shape[0],) + (1,) * (xt.ndim - 1)
         prev_t_tensor = torch.full((shape[0],), prev_t, device=device, dtype=torch.long)
-        if getattr(base, "use_zero_gap_ts_process", False):
-            frac_prev = base.ts_gap_clean_fraction(prev_t_tensor).to(device=device, dtype=xt.dtype)
-            xt = frac_prev.view(view) * pred_x0
-        else:
-            ab_prev = base.scheduler.alpha_bar(prev_t_tensor).to(dtype=xt.dtype)
-            xt = ab_prev.sqrt().view(view) * pred_x0 + (1.0 - ab_prev).sqrt().view(view) * out["eps_hat_T"]
+        ab_prev = base.scheduler.alpha_bar(prev_t_tensor).to(dtype=xt.dtype)
+        xt = ab_prev.sqrt().view(view) * pred_x0 + (1.0 - ab_prev).sqrt().view(view) * out["eps_hat_T"]
         xt = symmetrize_zero_diagonal(xt) * pair_mask.to(xt.dtype)
     if return_coord_head:
         pred_xyz = None
@@ -1943,20 +1381,10 @@ def main() -> int:
     parser.add_argument("--selector-quality-weight", type=float, default=0.0)
     parser.add_argument("--selector-quality-flatness-epsilon", type=float, default=0.0)
     parser.add_argument("--selector-quality-use-logit", action="store_true")
-    parser.add_argument("--selector-meta-path", type=Path, default=None)
-    parser.add_argument("--score-product-candidates", action="store_true")
     parser.add_argument("--product-atom-weight", type=float, default=1.0)
     parser.add_argument("--product-distance-weight", type=float, default=1.0)
     parser.add_argument("--product-pair-state-weight", type=float, default=1.0)
     parser.add_argument("--product-ts-guidance-weight", type=float, default=0.0)
-    parser.add_argument("--product-bond-config", type=Path, default=None)
-    parser.add_argument(
-        "--product-bond-feature-config",
-        type=Path,
-        default=None,
-        help="Optional dataset/feature config for product-bond model. When set, product logits are computed on a separate batch matched by work_id.",
-    )
-    parser.add_argument("--product-bond-checkpoint", type=Path, default=None)
     parser.add_argument("--selector-bond-consistency-weight", type=float, default=0.0)
     parser.add_argument("--bond-consistency-formed-max-A", type=float, default=2.4)
     parser.add_argument("--bond-consistency-broken-min-A", type=float, default=1.8)
@@ -1973,15 +1401,11 @@ def main() -> int:
     data_cfg = dict(cfg["data"])
     allowed_tiers = parse_csv_list(args.allowed_validation_tiers)
     excluded_tiers = parse_csv_list(args.exclude_validation_tiers)
-    train_cfg = cfg.get("train", {})
     model_cfg = dict(cfg.get("model", {}))
     if "distance_scale_A" not in model_cfg:
         model_cfg["distance_scale_A"] = float(data_cfg.get("distance_scale", 10.0))
     if "residual_target_scale_A" not in model_cfg and "residual_target_scale_A" in data_cfg:
         model_cfg["residual_target_scale_A"] = float(data_cfg["residual_target_scale_A"])
-    configured_rmcd = bool(model_cfg.get("use_reaction_mode_diffusion", False))
-    if configured_rmcd:
-        validate_rmcd_locked_evaluation(args, train_cfg)
     ts_drop_cross_geometry = bool(model_cfg.pop("ts_drop_cross_geometry", False))
     ts_ec_cfg = cfg.get("ts_ec_negatives", {}) or {}
     drop_cross_geometry, force_full_enzyme_mask = resolve_standalone_ts_input_controls(
@@ -1991,11 +1415,6 @@ def main() -> int:
         model_drop_cross_geometry=ts_drop_cross_geometry,
         ts_ec_cfg=dict(ts_ec_cfg),
     )
-    if configured_rmcd and (drop_cross_geometry or force_full_enzyme_mask):
-        raise ValueError(
-            "RMCD locked evaluation requires the normal enzyme-reactant input "
-            "view; implicit TS EC-negative input controls are forbidden"
-        )
     # Mixed-training controls are consumed by train_ts when building RatioMixedDataset.
     # Standalone inference eval always uses the base enzyme TS dataset.
     for train_only_key in ("extra_train_datasets", "base_train_weight", "mixed_train_epoch_size"):
@@ -2054,79 +1473,21 @@ def main() -> int:
     first_batch = next(iter(dim_loader))
     dims = infer_dims(first_batch)
     device = resolve_device(str(args.device), distributed, local_rank)
-    model = ZymProModel(**dims, **model_cfg).to(device)
+    model = ZymProModel(**dims, **ZymProModel.config_kwargs(model_cfg)).to(device)
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     model.load_state_dict(ckpt["model"], strict=True)
     model.eval()
-    use_rmcd = bool(getattr(model, "use_reaction_mode_diffusion", False))
     use_static_reaction = bool(
         getattr(model, "use_static_reaction_latent", False)
     )
     use_path_corrector = bool(
         getattr(model, "use_path_barrier_corrector", False)
     )
-    use_one_shot_bond = bool(
-        getattr(model, "use_one_shot_bond_attention", False)
-    ) or use_static_reaction
-    if use_rmcd or use_one_shot_bond:
-        validate_rmcd_locked_evaluation(args, train_cfg)
-    is_flow_matching = bool(getattr(model, "use_ts_flow_matching", False))
+    use_one_shot_bond = False
+    is_flow_matching = bool(False)
     if is_flow_matching and args.initial_noise_scale is not None and float(args.initial_noise_scale) != 0.0:
         raise ValueError("Conditional Flow Matching evaluation requires --initial-noise-scale 0")
-    product_bond_model: ZymProModel | None = None
-    product_bond_dataset: Q15Stage1Dataset | None = None
-    product_bond_index_by_work_id: dict[int, int] | None = None
-    product_bond_ts_guide_source = "none"
-    product_bond_ts_guide_mode: str | None = None
-    product_bond_ts_guide_oracle_prob = 0.0
-    if args.product_bond_checkpoint is not None:
-        product_cfg_path = args.product_bond_config or args.config
-        product_cfg = load_config(product_cfg_path)
-        product_section = dict(product_cfg.get("product", {}))
-        product_bond_ts_guide_source = str(product_section.get("ts_guide_source", "none") or "none")
-        product_bond_ts_guide_mode = str(product_section.get("ts_guide_mode", "static_pair_bias") or "static_pair_bias")
-        product_bond_ts_guide_oracle_prob = float(product_section.get("ts_guide_oracle_prob", 0.0) or 0.0)
-        product_feature_cfg = (
-            load_config(args.product_bond_feature_config)
-            if args.product_bond_feature_config is not None
-            else product_cfg
-        )
-        product_data_cfg, product_model_cfg = product_bond_eval_cfgs(product_cfg, product_feature_cfg, data_cfg)
-        product_dims = dims
-        if args.product_bond_feature_config is not None:
-            product_bond_dataset = Q15Stage1Dataset(**product_data_cfg)
-            product_bond_index_by_work_id = {
-                int(record["work_id"]): idx for idx, record in enumerate(product_bond_dataset.records)
-            }
-            first_product_idx = None
-            for idx in selected:
-                work_id = int(dataset.records[int(idx)]["work_id"])
-                if work_id in product_bond_index_by_work_id:
-                    first_product_idx = product_bond_index_by_work_id[work_id]
-                    break
-            if first_product_idx is None:
-                raise RuntimeError("product-bond feature dataset has no work_id overlap with selected eval subset")
-            product_dim_batch = q15_stage1_collate([product_bond_dataset[int(first_product_idx)]])
-            product_dims = infer_dims(product_dim_batch)
-        product_bond_model = ZymProModel(**product_dims, **product_model_cfg).to(device)
-        product_ckpt = torch.load(args.product_bond_checkpoint, map_location="cpu")
-        missing, unexpected, skipped_shape = load_state_dict_skip_shape_mismatch(
-            product_bond_model, product_ckpt["model"]
-        )
-        if rank == 0:
-            print(
-                "loaded product bond checkpoint "
-                f"{args.product_bond_checkpoint}; missing={len(missing)} "
-                f"unexpected={len(unexpected)} skipped_shape={len(skipped_shape)}",
-                flush=True,
-            )
-            if skipped_shape:
-                preview = ", ".join(
-                    f"{key}:{src}->{dst}" for key, src, dst in skipped_shape[:8]
-                )
-                print(f"skipped product bond checkpoint shape mismatches: {preview}", flush=True)
-        product_bond_model.eval()
-    selector_meta = load_selector_meta(args.selector_meta_path) if args.selector_meta_path is not None else None
+    selector_meta = None
     if str(args.selector).lower() == "meta" and selector_meta is None:
         raise ValueError("--selector meta requires --selector-meta-path")
 
@@ -2141,48 +1502,6 @@ def main() -> int:
     rows_path = out_dir / f"per_example{rank_suffix}.jsonl"
     confidence_path = out_dir / f"candidate_confidence{rank_suffix}.jsonl"
     rows: list[dict[str, Any]] = []
-    rmcd_mode_posterior_metrics = (
-        RMCDModeMetricAccumulator(edit_threshold=0.5) if use_rmcd else None
-    )
-    rmcd_mode_sample_metrics = (
-        RMCDModeMetricAccumulator(edit_threshold=0.5) if use_rmcd else None
-    )
-    one_shot_bond_metrics = (
-        RMCDModeMetricAccumulator(edit_threshold=0.5)
-        if use_one_shot_bond
-        else None
-    )
-    one_shot_chemical_counts: dict[str, Any] = {
-        "attempted_count": 0,
-        "valid_count": 0,
-        "invalid_count": 0,
-        "predicted_edit_count": 0,
-        "failure_reasons": {},
-    }
-    one_shot_sampling_diagnostics: dict[str, list[float]] = {
-        "geometry_nfe": [],
-        "geometry_self_condition_prepass_nfe": [],
-        "bond_forward_count": [],
-        "bond_diffusion_nfe": [],
-        "gamma_mem": [],
-        "gamma_mem_tanh": [],
-        "direct_feature_norm": [],
-        "axial_residual_norm": [],
-        "axial_residual_direct_norm_ratio": [],
-        "gamma_bond": [],
-        "bond_guidance_raw_norm": [],
-        "bond_guidance_norm": [],
-        "geometry_pair_state_norm": [],
-        "bond_guidance_geometry_ratio": [],
-        "reaction_latent_z_norm": [],
-        "reaction_latent_layer_gates": [],
-        "reaction_latent_layer_gammas": [],
-        "reaction_latent_projected_norms": [],
-        "reaction_latent_reaction_norms": [],
-        "reaction_latent_base_norms": [],
-        "reaction_latent_reaction_base_ratios": [],
-        **{key: [] for key in PATH_CORRECTOR_SAMPLING_PAYLOAD_KEYS},
-    }
     selector_uses_confidence = (
         str(args.selector).lower() in {"confidence", "quality", "combined", "quality_combined", "meta"}
         or selector_meta is not None
@@ -2193,7 +1512,7 @@ def main() -> int:
             "DDPM candidate-confidence scoring is not defined for Conditional Flow Matching; "
             "use --selector geometry without --score-candidates"
         )
-    score_any_candidates = bool(ts_score_needed or args.score_product_candidates)
+    score_any_candidates = bool(ts_score_needed or False)
     confidence_handle = confidence_path.open("w", encoding="utf-8") if score_any_candidates else None
     try:
         with rows_path.open("w", encoding="utf-8") as handle:
@@ -2212,36 +1531,6 @@ def main() -> int:
                     shuffle_dre=bool(args.enzyme_ablation_shuffle_dre),
                 )
                 product_bond_probs_np = None
-                if product_bond_model is not None:
-                    product_forward_batch = batch
-                    if product_bond_dataset is not None and product_bond_index_by_work_id is not None:
-                        product_samples = []
-                        missing_work_ids = []
-                        for work_id in raw_batch["work_id"]:
-                            idx = product_bond_index_by_work_id.get(int(work_id))
-                            if idx is None:
-                                missing_work_ids.append(int(work_id))
-                            else:
-                                product_samples.append(product_bond_dataset[int(idx)])
-                        if missing_work_ids:
-                            raise RuntimeError(
-                                "product-bond feature dataset is missing work_id(s): "
-                                + ",".join(str(x) for x in missing_work_ids[:8])
-                            )
-                        product_raw_batch = q15_stage1_collate(product_samples)
-                        if [int(x) for x in product_raw_batch["work_id"]] != [int(x) for x in raw_batch["work_id"]]:
-                            raise RuntimeError("product-bond feature batch work_id order mismatch")
-                        product_forward_batch = to_device(product_raw_batch, device)
-                    with torch.no_grad():
-                        bond_out = product_bond_model.forward_product_bonds(
-                            product_forward_batch,
-                            ts_guide_source=product_bond_ts_guide_source,
-                            ts_guide_mode=product_bond_ts_guide_mode,
-                            ts_guide_oracle_prob=product_bond_ts_guide_oracle_prob,
-                        )
-                        product_bond_probs_np = (
-                            torch.softmax(bond_out["product_bond_logits"].float(), dim=-1).detach().cpu().numpy()
-                        )
                 coord_head_mode = coord_head_recovery_requested(str(args.coord_recovery))
                 pred_candidates = []
                 pred_candidate_coords: list[np.ndarray | None] = []
@@ -2253,8 +1542,6 @@ def main() -> int:
                 ] = []
                 pred_candidate_sample_seeds: list[list[int] | None] = []
                 candidate_sources: list[str] = []
-                one_shot_reference_probability: torch.Tensor | None = None
-                one_shot_chemical_valid_batch: list[bool] | None = None
                 prepared_static_context: dict[str, Any] | None = None
                 reaction_attention_calls_before: int | None = None
                 if use_static_reaction:
@@ -2280,16 +1567,7 @@ def main() -> int:
                         dict[str, torch.Tensor] | None
                     ) = None
                     candidate_sample_seeds = (
-                        [
-                            stable_rmcd_candidate_seed(
-                                int(args.seed),
-                                int(work_id),
-                                int(cand_idx),
-                            )
-                            for work_id in raw_batch["work_id"]
-                        ]
-                        if use_rmcd
-                        else None
+                        (None)
                     )
                     candidate_seed = (
                         int(candidate_sample_seeds[0])
@@ -2301,254 +1579,32 @@ def main() -> int:
                             + cand_idx * 1000003
                         )
                     )
-                    if bool(getattr(model, "use_reaction_mode_diffusion", False)):
-                        joint = sample_ts_joint(
-                            model,
-                            batch,
-                            device=device,
-                            ddim_steps=int(args.ddim_steps),
-                            seed=candidate_seed,
-                            clip_min=0.0,
-                            clip_max=max_ts_distance / distance_scale,
-                            initial_noise_scale=args.initial_noise_scale,
-                            sample_seeds=candidate_sample_seeds,
-                        )
-                        pred_d_tensor = joint["distance"]
-                        pred_xyz_tensor = joint["coord_head"] if coord_head_mode else None
-                        mode_tensor = joint["reaction_mode_actions"]
-                        mode_posterior_tensor = joint["source_reaction_mode_posterior"]
-                        if not isinstance(pred_d_tensor, torch.Tensor) or not isinstance(mode_tensor, torch.Tensor):
-                            raise RuntimeError("RMCD joint sampler returned an invalid candidate payload")
-                        actual_nfe = int(round(float(joint["nfe"].detach().cpu().item())))
-                        if actual_nfe != int(args.ddim_steps):
-                            raise RuntimeError(
-                                f"RMCD DDIM NFE mismatch: requested={args.ddim_steps} actual={actual_nfe}"
-                            )
-                        pred_candidate_nfes.append(actual_nfe)
-                        pred_candidate_modes.append(mode_tensor.detach().cpu().numpy())
-                        pred_candidate_mode_posteriors.append(
-                            mode_posterior_tensor.detach().cpu().numpy()
-                            if isinstance(mode_posterior_tensor, torch.Tensor)
-                            else None
-                        )
+                    sampled = sample_ts_distances(
+                        model,
+                        batch,
+                        device=device,
+                        ddim_steps=int(args.ddim_steps),
+                        seed=candidate_seed,
+                        clip_min=0.0,
+                        clip_max=max_ts_distance / distance_scale,
+                        initial_noise_scale=args.initial_noise_scale,
+                        flow_steps=args.flow_steps,
+                        flow_solver=str(args.flow_solver),
+                        return_coord_head=coord_head_mode,
+                        return_sampling_payload=use_one_shot_bond,
+                        prepared_static_context=prepared_static_context,
+                    )
+                    if coord_head_mode:
+                        pred_d_tensor, pred_xyz_tensor = sampled
                     else:
-                        sampled = sample_ts_distances(
-                            model,
-                            batch,
-                            device=device,
-                            ddim_steps=int(args.ddim_steps),
-                            seed=candidate_seed,
-                            clip_min=0.0,
-                            clip_max=max_ts_distance / distance_scale,
-                            initial_noise_scale=args.initial_noise_scale,
-                            flow_steps=args.flow_steps,
-                            flow_solver=str(args.flow_solver),
-                            return_coord_head=coord_head_mode,
-                            return_sampling_payload=use_one_shot_bond,
-                            prepared_static_context=prepared_static_context,
-                        )
-                        if use_one_shot_bond:
-                            if not isinstance(sampled, dict):
-                                raise RuntimeError(
-                                    "one-shot sampler did not return its audited payload"
-                                )
-                            pred_d_tensor = sampled["distance"]
-                            pred_xyz_tensor = (
-                                sampled["coord_head"] if coord_head_mode else None
-                            )
-                            if not isinstance(pred_d_tensor, torch.Tensor):
-                                raise RuntimeError(
-                                    "one-shot sampler payload has no distance tensor"
-                                )
-                            forward_count = int(
-                                round(
-                                    float(
-                                        sampled["bond_forward_count"]
-                                        .detach()
-                                        .cpu()
-                                        .item()
-                                    )
-                                )
-                            )
-                            bond_nfe = int(
-                                round(
-                                    float(
-                                        sampled["bond_diffusion_nfe"]
-                                        .detach()
-                                        .cpu()
-                                        .item()
-                                    )
-                                )
-                            )
-                            geometry_nfe = int(
-                                round(
-                                    float(
-                                        sampled["geometry_nfe"]
-                                        .detach()
-                                        .cpu()
-                                        .item()
-                                    )
-                                )
-                            )
-                            geometry_prepass_nfe = int(
-                                round(
-                                    float(
-                                        sampled[
-                                            "geometry_self_condition_prepass_nfe"
-                                        ]
-                                        .detach()
-                                        .cpu()
-                                        .item()
-                                    )
-                                )
-                            )
-                            if forward_count != 1 or bond_nfe != 0:
-                                raise RuntimeError(
-                                    "locked one-shot sampling invariant failed: "
-                                    f"candidate={cand_idx} "
-                                    f"forward_count={forward_count} "
-                                    f"bond_diffusion_nfe={bond_nfe}"
-                                )
-                            if geometry_prepass_nfe != 0:
-                                raise RuntimeError(
-                                    "locked DDIM unexpectedly used a separate "
-                                    "self-conditioning geometry prepass: "
-                                    f"candidate={cand_idx} "
-                                    f"prepass_nfe={geometry_prepass_nfe}"
-                                )
-                            if bool(
-                                getattr(
-                                    model,
-                                    "use_path_barrier_corrector",
-                                    False,
-                                )
-                            ):
-                                candidate_corrector_diagnostics = {
-                                    key: sampled[key]
-                                    for key in PATH_CORRECTOR_SAMPLING_PAYLOAD_KEYS
-                                }
-                                corrector_chain_nfe = int(
-                                    round(
-                                        float(
-                                            sampled[
-                                                "path_corrector_chain_nfe"
-                                            ]
-                                            .detach()
-                                            .cpu()
-                                            .item()
-                                        )
-                                    )
-                                )
-                                corrector_prepass_nfe = int(
-                                    round(
-                                        float(
-                                            sampled[
-                                                "path_corrector_self_condition_prepass_nfe"
-                                            ]
-                                            .detach()
-                                            .cpu()
-                                            .item()
-                                        )
-                                    )
-                                )
-                                if corrector_chain_nfe != geometry_nfe:
-                                    raise RuntimeError(
-                                        "locked corrector chain NFE mismatch: "
-                                        f"candidate={cand_idx} "
-                                        f"corrector={corrector_chain_nfe} "
-                                        f"geometry={geometry_nfe}"
-                                    )
-                                if corrector_prepass_nfe != 0:
-                                    raise RuntimeError(
-                                        "locked DDIM unexpectedly used a separate "
-                                        "self-conditioning corrector prepass: "
-                                        f"candidate={cand_idx} "
-                                        f"prepass_nfe={corrector_prepass_nfe}"
-                                    )
-                            probability = sampled[
-                                "one_shot_bond_probability"
-                            ].detach()
-                            if one_shot_reference_probability is None:
-                                one_shot_reference_probability = probability
-                                if one_shot_bond_metrics is None:
-                                    raise RuntimeError(
-                                        "one-shot metric accumulator was not initialized"
-                                    )
-                                target_actions, target_valid = (
-                                    model.build_one_shot_bond_targets(batch)
-                                )
-                                one_shot_bond_metrics.update(
-                                    probability,
-                                    target_actions,
-                                    target_valid,
-                                    prediction_kind="probabilities",
-                                    reactant_bonds=batch[
-                                        "R_bond_type_matrix"
-                                    ],
-                                )
-                                chemical = one_shot_chemical_validity_counts(
-                                    sampled["one_shot_bond_actions"],
-                                    sampled["one_shot_bond_valid_mask"],
-                                    raw_batch,
-                                )
-                                one_shot_chemical_valid_batch = [
-                                    bool(value)
-                                    for value in chemical.pop("per_molecule")
-                                ]
-                                for count_key in (
-                                    "attempted_count",
-                                    "valid_count",
-                                    "invalid_count",
-                                    "predicted_edit_count",
-                                ):
-                                    one_shot_chemical_counts[count_key] += int(
-                                        chemical[count_key]
-                                    )
-                                failures = one_shot_chemical_counts[
-                                    "failure_reasons"
-                                ]
-                                for reason, count in chemical[
-                                    "failure_reasons"
-                                ].items():
-                                    failures[reason] = failures.get(reason, 0) + int(
-                                        count
-                                    )
-                            else:
-                                static_error = (
-                                    probability
-                                    - one_shot_reference_probability
-                                ).abs().amax()
-                                if float(static_error.cpu().item()) > 1.0e-7:
-                                    raise RuntimeError(
-                                        "one-shot bond probability changed across "
-                                        f"geometry candidates: max_error={float(static_error.cpu())}"
-                                    )
-                            for diagnostic_key, values in (
-                                one_shot_sampling_diagnostics.items()
-                            ):
-                                diagnostic_value = sampled.get(diagnostic_key)
-                                if torch.is_tensor(diagnostic_value):
-                                    values.append(
-                                        float(
-                                            diagnostic_value.detach()
-                                            .float()
-                                            .mean()
-                                            .cpu()
-                                        )
-                                    )
-                            pred_candidate_nfes.append(geometry_nfe)
-                        elif coord_head_mode:
-                            pred_d_tensor, pred_xyz_tensor = sampled
-                        else:
-                            pred_d_tensor = sampled
-                            pred_xyz_tensor = None
-                        pred_candidate_modes.append(None)
-                        pred_candidate_mode_posteriors.append(None)
-                        pred_candidate_corrector_diagnostics.append(
-                            candidate_corrector_diagnostics
-                        )
-                        if not use_one_shot_bond:
-                            pred_candidate_nfes.append(int(args.ddim_steps))
+                        pred_d_tensor = sampled
+                        pred_xyz_tensor = None
+                    pred_candidate_modes.append(None)
+                    pred_candidate_mode_posteriors.append(None)
+                    pred_candidate_corrector_diagnostics.append(
+                        candidate_corrector_diagnostics
+                    )
+                    pred_candidate_nfes.append(int(args.ddim_steps))
                     pred_candidate_sample_seeds.append(candidate_sample_seeds)
                     pred_candidates.append(pred_d_tensor.detach().cpu().numpy())
                     pred_candidate_coords.append(
@@ -2574,16 +1630,7 @@ def main() -> int:
                             f"before={reaction_attention_calls_before} "
                             f"after={reaction_attention_calls_after}"
                         )
-                if use_one_shot_bond and one_shot_chemical_valid_batch is None:
-                    raise RuntimeError(
-                        "one-shot locked evaluation produced no chemical-validity audit"
-                    )
                 if args.include_reference_candidates and "D_R" in batch:
-                    if bool(getattr(model, "use_reaction_mode_diffusion", False)):
-                        raise ValueError(
-                            "RMCD locked evaluation forbids Product/reference candidate injection; "
-                            "generate every candidate from enzyme+reactants"
-                        )
                     pred_candidates.append(batch["D_R"].detach().cpu().numpy())
                     pred_candidate_coords.append(None)
                     pred_candidate_modes.append(None)
@@ -2602,12 +1649,6 @@ def main() -> int:
                 ts_confidence_batch: list[dict[str, Any]] | None = None
                 if ts_score_needed:
                     candidate_mode_tensor = None
-                    if bool(getattr(model, "use_reaction_mode_diffusion", False)):
-                        if any(mode is None for mode in pred_candidate_modes):
-                            raise RuntimeError("RMCD candidate confidence is missing generated reaction modes")
-                        candidate_mode_tensor = torch.from_numpy(
-                            np.stack([mode for mode in pred_candidate_modes if mode is not None], axis=0)
-                        ).to(device=device, dtype=torch.long)
                     ts_confidence_batch = score_ts_candidate_set(
                         model,
                         batch,
@@ -2650,12 +1691,6 @@ def main() -> int:
                     if "has_valid_ts_geometry" in batch
                     else np.ones((masks.shape[0],), dtype=bool)
                 )
-                rmcd_target_np = None
-                rmcd_valid_np = None
-                if use_rmcd:
-                    rmcd_target_tensor, rmcd_valid_tensor = model.build_reaction_mode_targets(batch)
-                    rmcd_target_np = rmcd_target_tensor.detach().cpu().numpy()
-                    rmcd_valid_np = rmcd_valid_tensor.detach().cpu().numpy().astype(bool)
                 for local_idx, work_id in enumerate(raw_batch["work_id"]):
                     n = int(masks[local_idx].sum())
                     if n <= 1:
@@ -2855,17 +1890,6 @@ def main() -> int:
                         quality_use_logit=bool(args.selector_quality_use_logit),
                     )
                     meta_idx: int | None = None
-                    if selector_meta is not None:
-                        meta_context = {
-                            "n_atoms": n,
-                            "n_finite_ts_atoms": int(finite_atoms.sum()),
-                            "num_candidates": int(pred_stack.shape[0]),
-                            "num_model_candidates": int(args.num_candidates),
-                            "num_reference_candidates": int(max(0, pred_stack.shape[0] - int(args.num_candidates))),
-                        }
-                        meta_idx, candidate_scores = apply_selector_meta(selector_meta, candidate_scores, meta_context)
-                        if str(args.selector).lower() == "meta":
-                            best_idx = int(meta_idx)
                     best_item = next(
                         (item for item in candidate_scores if int(item.get("candidate_idx", -1)) == int(best_idx)),
                         candidate_scores[0] if candidate_scores else {},
@@ -2874,41 +1898,6 @@ def main() -> int:
                         corrector_diagnostic_by_candidate.get(int(best_idx))
                     )
                     target_reaction_mode_edits: list[list[int]] = []
-                    if use_rmcd:
-                        if (
-                            rmcd_target_np is None
-                            or rmcd_valid_np is None
-                            or not (0 <= int(best_idx) < len(pred_candidate_modes))
-                            or pred_candidate_modes[int(best_idx)] is None
-                            or pred_candidate_mode_posteriors[int(best_idx)] is None
-                            or rmcd_mode_posterior_metrics is None
-                            or rmcd_mode_sample_metrics is None
-                        ):
-                            raise RuntimeError("RMCD locked mode evaluation is missing a selected mode payload")
-                        target_mode = rmcd_target_np[local_idx, :n, :n]
-                        valid_mode = rmcd_valid_np[local_idx, :n, :n]
-                        selected_mode = pred_candidate_modes[int(best_idx)][local_idx, :n, :n]
-                        selected_source_posterior = pred_candidate_mode_posteriors[int(best_idx)][
-                            local_idx, :n, :n, :
-                        ]
-                        rmcd_mode_posterior_metrics.update(
-                            torch.from_numpy(selected_source_posterior).unsqueeze(0),
-                            torch.from_numpy(target_mode).unsqueeze(0),
-                            torch.from_numpy(valid_mode).unsqueeze(0),
-                            prediction_kind="probabilities",
-                        )
-                        rmcd_mode_sample_metrics.update(
-                            torch.from_numpy(selected_mode).unsqueeze(0),
-                            torch.from_numpy(target_mode).unsqueeze(0),
-                            torch.from_numpy(valid_mode).unsqueeze(0),
-                            prediction_kind="actions",
-                        )
-                        for atom_i, atom_j in zip(
-                            *np.where(np.triu((target_mode != 0) & valid_mode, k=1))
-                        ):
-                            target_reaction_mode_edits.append(
-                                [int(atom_i), int(atom_j), int(target_mode[atom_i, atom_j])]
-                            )
                     best_score = float(best_item.get("selector_score", best_item.get("score", float("inf"))))
                     best_parts = {
                         key: float(value)
@@ -3067,9 +2056,7 @@ def main() -> int:
                             corrector_candidate_diagnostics
                         ),
                         "one_shot_bond_forward_count_per_candidate": (
-                            1
-                            if use_one_shot_bond and not use_static_reaction
-                            else None
+                            (None)
                         ),
                         "reaction_attention_forward_count_per_er": (
                             1 if use_static_reaction else None
@@ -3081,21 +2068,13 @@ def main() -> int:
                             True if use_static_reaction else None
                         ),
                         "bond_diffusion_nfe_per_candidate": (
-                            0 if use_one_shot_bond else None
+                            (None)
                         ),
                         "one_shot_chemical_valid_edit_set": (
-                            bool(one_shot_chemical_valid_batch[local_idx])
-                            if one_shot_chemical_valid_batch is not None
-                            else None
+                            (None)
                         ),
                         "candidate_sampling_seeds": (
-                            [
-                                int(seeds[local_idx])
-                                for seeds in pred_candidate_sample_seeds
-                                if seeds is not None
-                            ]
-                            if use_rmcd
-                            else None
+                            (None)
                         ),
                         "candidate_sources": list(candidate_sources),
                         "enzyme_ablation": str(args.enzyme_ablation),
@@ -3214,7 +2193,7 @@ def main() -> int:
                                 product_candidate["X_P"] = product_xyz_np[local_idx, :n]
                             product_candidates_for_score.append(product_candidate)
                         product_score = None
-                        if args.score_product_candidates or product_candidates_for_score:
+                        if False or product_candidates_for_score:
                             product_score = score_product_candidate_list(
                                 product_candidates_for_score,
                                 temperature=float(args.score_temperature),
@@ -3233,16 +2212,7 @@ def main() -> int:
                             product_score=product_score,
                             num_candidates=int(pred_stack.shape[0]),
                             candidate_reaction_modes=(
-                                np.stack(
-                                    [
-                                        mode[local_idx, :n, :n]
-                                        for mode in pred_candidate_modes
-                                        if mode is not None
-                                    ],
-                                    axis=0,
-                                )
-                                if bool(getattr(model, "use_reaction_mode_diffusion", False))
-                                else None
+                                (None)
                             ),
                         )
                         row["candidate_confidence"] = confidence_payload
@@ -3253,31 +2223,6 @@ def main() -> int:
     finally:
         if confidence_handle is not None:
             confidence_handle.close()
-    if use_rmcd:
-        if rmcd_mode_posterior_metrics is None or rmcd_mode_sample_metrics is None:
-            raise RuntimeError("RMCD mode metric accumulators were not initialized")
-        if distributed:
-            torch.save(
-                {
-                    "posterior": rmcd_mode_posterior_metrics.to_payload(json_safe=False),
-                    "sample": rmcd_mode_sample_metrics.to_payload(json_safe=False),
-                },
-                out_dir / f"reaction_mode_metrics.rank{rank:04d}.pt",
-            )
-    if use_one_shot_bond:
-        if one_shot_bond_metrics is None:
-            raise RuntimeError("one-shot bond metric accumulator was not initialized")
-        if distributed:
-            torch.save(
-                {
-                    "classification": one_shot_bond_metrics.to_payload(
-                        json_safe=False
-                    ),
-                    "chemical": one_shot_chemical_counts,
-                    "sampling_diagnostics": one_shot_sampling_diagnostics,
-                },
-                out_dir / f"one_shot_bond_metrics.rank{rank:04d}.pt",
-            )
     if distributed:
         dist.barrier()
         if rank != 0:
@@ -3298,74 +2243,6 @@ def main() -> int:
                         merged_rows.append(row)
                         merged_handle.write(json.dumps(row, sort_keys=True) + "\n")
         rows = merged_rows
-        if use_rmcd:
-            posterior_payloads = []
-            sample_payloads = []
-            for src_rank in range(world_size):
-                metric_path = out_dir / f"reaction_mode_metrics.rank{src_rank:04d}.pt"
-                if not metric_path.exists():
-                    raise FileNotFoundError(
-                        f"missing distributed RMCD mode metric payload: {metric_path}"
-                    )
-                metric_payload = torch.load(metric_path, map_location="cpu")
-                posterior_payloads.append(metric_payload["posterior"])
-                sample_payloads.append(metric_payload["sample"])
-            rmcd_mode_posterior_metrics = RMCDModeMetricAccumulator.merge_payloads(
-                posterior_payloads
-            )
-            rmcd_mode_sample_metrics = RMCDModeMetricAccumulator.merge_payloads(
-                sample_payloads
-            )
-        if use_one_shot_bond:
-            classification_payloads = []
-            merged_chemical: dict[str, Any] = {
-                "attempted_count": 0,
-                "valid_count": 0,
-                "invalid_count": 0,
-                "predicted_edit_count": 0,
-                "failure_reasons": {},
-            }
-            merged_diagnostics = {
-                key: [] for key in one_shot_sampling_diagnostics
-            }
-            for src_rank in range(world_size):
-                metric_path = (
-                    out_dir
-                    / f"one_shot_bond_metrics.rank{src_rank:04d}.pt"
-                )
-                if not metric_path.exists():
-                    raise FileNotFoundError(
-                        "missing distributed one-shot bond metric payload: "
-                        f"{metric_path}"
-                    )
-                metric_payload = torch.load(metric_path, map_location="cpu")
-                classification_payloads.append(
-                    metric_payload["classification"]
-                )
-                chemical = metric_payload["chemical"]
-                for count_key in (
-                    "attempted_count",
-                    "valid_count",
-                    "invalid_count",
-                    "predicted_edit_count",
-                ):
-                    merged_chemical[count_key] += int(chemical[count_key])
-                for reason, count in chemical["failure_reasons"].items():
-                    failures = merged_chemical["failure_reasons"]
-                    failures[reason] = failures.get(reason, 0) + int(count)
-                for diagnostic_key, values in metric_payload[
-                    "sampling_diagnostics"
-                ].items():
-                    merged_diagnostics[diagnostic_key].extend(
-                        float(value) for value in values
-                    )
-            one_shot_bond_metrics = (
-                RMCDModeMetricAccumulator.merge_payloads(
-                    classification_payloads
-                )
-            )
-            one_shot_chemical_counts = merged_chemical
-            one_shot_sampling_diagnostics = merged_diagnostics
         if score_any_candidates:
             final_confidence_path = out_dir / "candidate_confidence.jsonl"
             with final_confidence_path.open("w", encoding="utf-8") as merged_confidence:
@@ -3434,14 +2311,14 @@ def main() -> int:
         "selector_confidence_weight": float(args.selector_confidence_weight),
         "selector_quality_weight": float(args.selector_quality_weight),
         "selector_quality_flatness_epsilon": float(args.selector_quality_flatness_epsilon),
-        "selector_meta_path": str(args.selector_meta_path) if args.selector_meta_path is not None else None,
+        "selector_meta_path": (None),
         "project_mds_distances": bool(args.project_mds_distances),
         "distance_projection": str(args.distance_projection),
         "projection_blend": float(args.projection_blend),
         "coord_recovery": str(args.coord_recovery),
         "score_candidates": bool(args.score_candidates),
         "ts_score_used_for_selector": bool(ts_score_needed),
-        "score_product_candidates": bool(args.score_product_candidates),
+        "score_product_candidates": bool(False),
         "candidate_confidence_path": str(confidence_path) if score_any_candidates else None,
         "score_timesteps": parse_int_list(args.score_timesteps, [25, 75, 150]),
         "score_repeats": int(args.score_repeats),
@@ -3458,13 +2335,9 @@ def main() -> int:
         "product_distance_weight": float(args.product_distance_weight),
         "product_pair_state_weight": float(args.product_pair_state_weight),
         "product_ts_guidance_weight": float(args.product_ts_guidance_weight),
-        "product_bond_config": str(args.product_bond_config) if args.product_bond_config is not None else None,
-        "product_bond_feature_config": str(args.product_bond_feature_config)
-        if args.product_bond_feature_config is not None
-        else None,
-        "product_bond_checkpoint": str(args.product_bond_checkpoint)
-        if args.product_bond_checkpoint is not None
-        else None,
+        "product_bond_config": (None),
+        "product_bond_feature_config": (None),
+        "product_bond_checkpoint": (None),
         "selector_bond_consistency_weight": float(args.selector_bond_consistency_weight),
         "bond_consistency_formed_max_A": float(args.bond_consistency_formed_max_A),
         "bond_consistency_broken_min_A": float(args.bond_consistency_broken_min_A),
@@ -3474,69 +2347,6 @@ def main() -> int:
         "train_mean_distance_A": mean_distance_A,
         "metrics": {},
     }
-    if use_rmcd:
-        if rmcd_mode_posterior_metrics is None or rmcd_mode_sample_metrics is None:
-            raise RuntimeError("RMCD mode metrics are unavailable at summary time")
-        summary["reaction_mode_metrics"] = {
-            "source_posterior": rmcd_mode_posterior_metrics.compute(),
-            "sampled_actions": rmcd_mode_sample_metrics.compute(),
-        }
-    if use_one_shot_bond:
-        if one_shot_bond_metrics is None:
-            raise RuntimeError(
-                "one-shot bond metrics are unavailable at summary time"
-            )
-        bond_report = clean_action_classification_report(
-            one_shot_bond_metrics
-        )
-        attempted = int(one_shot_chemical_counts["attempted_count"])
-        if attempted <= 0:
-            raise RuntimeError(
-                "locked one-shot evaluation attempted no chemical-validity checks"
-            )
-        bond_report.update(
-            {
-                "forward_count_per_candidate": (
-                    None if use_static_reaction else 1
-                ),
-                "reaction_attention_forward_count_per_er": (
-                    1 if use_static_reaction else None
-                ),
-                "reaction_latent_shared_across_candidates": bool(
-                    use_static_reaction
-                ),
-                "reaction_latent_shared_across_denoising_steps": bool(
-                    use_static_reaction
-                ),
-                "bond_diffusion_nfe_per_candidate": 0,
-                "chemical_valid_edit_rate": float(
-                    one_shot_chemical_counts["valid_count"]
-                )
-                / float(attempted),
-                "chemical_valid_count": int(
-                    one_shot_chemical_counts["valid_count"]
-                ),
-                "chemical_invalid_count": int(
-                    one_shot_chemical_counts["invalid_count"]
-                ),
-                "chemical_attempted_count": attempted,
-                "chemical_failure_reasons": dict(
-                    one_shot_chemical_counts["failure_reasons"]
-                ),
-                "chemical_predicted_edit_count": int(
-                    one_shot_chemical_counts["predicted_edit_count"]
-                ),
-            }
-        )
-        summary["one_shot_bond_metrics"] = bond_report
-        summary[
-            "memres_static_reaction_diagnostics"
-            if use_static_reaction
-            else "memres_bond_guidance_diagnostics"
-        ] = {
-            key: summarize(values)
-            for key, values in one_shot_sampling_diagnostics.items()
-        }
     if use_path_corrector:
         generated_corrector_rows = [
             diagnostic

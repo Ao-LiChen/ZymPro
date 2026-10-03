@@ -81,10 +81,6 @@ model:
   freeze_shared_encoder: true
   freeze_ts_branch: true
   freeze_unused_ts_final_pair_to_atom: true
-  separate_product_encoder_copy: false
-  product_head_warmup_steps: 0
-  product_encoder_warmup_mode: lr
-  unfreeze_encoder_after_warmup: false
   d_model: 384
   d_pair: 192
   num_layers: 2
@@ -113,8 +109,6 @@ model:
   rollout_self_conditioning: true
   rollout_self_condition_prob: 0.35
   rollout_self_condition_steps: 25
-  use_ts_feasibility_head: false
-  use_product_reaction_center_head: false
   use_product_smiles_decoder: true
   use_product_smiles_token_encoder: true
   product_smiles_memory_mode: atom_only
@@ -168,19 +162,7 @@ model:
   cross_pair_log_diagnostics: true
   ts_drop_cross_geometry: true
   ts_geometry_process: ddpm
-  use_reaction_mode_diffusion: false
   use_static_reaction_latent: true
-  use_one_shot_bond_attention: false
-  use_static_bond_guidance: false
-  ts_feasibility_dropout: 0.05
-  ts_feasibility_hidden_mult: 2.0
-  ts_feasibility_source: memory
-  ts_feasibility_arch: candidate_pair_bias_attention
-  ts_feasibility_num_layers: 3
-  ts_feasibility_num_heads: 8
-  ts_feasibility_pair_bias_max: 8.0
-  ts_feasibility_drop_cross_geometry: true
-  ts_feasibility_force_full_enzyme_mask: true
   use_quality_head: true
   use_coord_residual_head: true
   coord_residual_scale_A: 2.0
@@ -201,8 +183,6 @@ model:
   path_corrector_gate_init_effective: 0.025
   path_corrector_time_gate_final_weight_std: 0.001
   path_corrector_time_gate_final_bias: 0.0
-  use_product_bond_diffusion: false
-  load_additional_frozen_prefixes_from: []
 product:
   smiles_tokenizer: molecular_transformer
   smiles_target_mode: full_product
@@ -284,10 +264,6 @@ train:
   - path_corrector
   - path_corrector_time_gate
   output_dir: outputs/product_test
-  require_allenzyme_features: true
-  all_enzyme_feature_dir_fragment: enzyme_site32
-  expected_e_res_dim: 1024
-  expected_e_pair_dim: 5
   feature_dims:
     r_atom_dim: 768
     r_pair_dim: 512
@@ -320,18 +296,8 @@ train:
   warmup_steps: 1000
   weight_decay: 0.001
   grad_clip: 1.0
-  separate_product_encoder_grad_clip: false
   max_steps: 0
   log_every: 10
-  log_product_grad_metrics: true
-  log_product_grad_until_step: 6
-  log_product_grad_prefixes:
-  - product_smiles_token_encoder.
-  - product_smiles_decoder.
-  - product_token_ts_distance_proj.
-  - product_token_ts_delta_proj.
-  log_ts_grad_metrics: true
-  log_ts_grad_first_step: true
   save_every: 768
   eval_every: 768
   keep_checkpoints: 4
@@ -353,8 +319,8 @@ train:
   early_stop_min_delta: 0.0
   skip_final_eval: true
   auto_resume: false
-  comment: Validation-only Product training bound to the fresh joint-e2e-v4 TS winner
-    and its unique, complete Product-free DDIM25/K4 cache.
+  comment: Product generation uses a frozen TS model and cached DDIM-25 guidance with
+    four candidates.
   wandb: false
 ddp:
   backend: nccl

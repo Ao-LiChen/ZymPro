@@ -42,22 +42,9 @@ data:
   ts_guidance_cache_required: false
   corrector_path_manifest: data/paths/manifest.jsonl
   corrector_path_cache_required: true
-  corrector_path_manifest_sha256: 774b3f79d3eac4351c990677890ad4edde52e5381b9a88c2aeecac2f40d46d34
 ts_ec_negatives:
-  enabled: false
-  eval_enabled: false
-  test_enabled: false
-  manifest_path: null
-  levels:
-  - L1
-  - L2
-  - L3
-  seed: 20260617
   drop_cross_geometry: true
   force_full_enzyme_mask: true
-  data_source_label: enzyme_ec_negative
-  return_groups: false
-  resample_negatives_by_epoch: false
 model:
   d_model: 384
   d_pair: 192
@@ -97,20 +84,7 @@ model:
   rollout_self_conditioning: true
   rollout_self_condition_prob: 0.35
   rollout_self_condition_steps: 25
-  use_reaction_mode_diffusion: false
   use_static_reaction_latent: true
-  use_one_shot_bond_attention: false
-  use_static_bond_guidance: false
-  use_ts_feasibility_head: false
-  ts_feasibility_dropout: 0.05
-  ts_feasibility_hidden_mult: 2.0
-  ts_feasibility_source: memory
-  ts_feasibility_arch: candidate_pair_bias_attention
-  ts_feasibility_num_layers: 3
-  ts_feasibility_num_heads: 8
-  ts_feasibility_pair_bias_max: 8.0
-  ts_feasibility_drop_cross_geometry: true
-  ts_feasibility_force_full_enzyme_mask: true
   use_quality_head: true
   use_coord_residual_head: true
   coord_residual_scale_A: 2.0
@@ -139,22 +113,8 @@ loss:
   lambda_quality: 0.05
   lambda_coord: 0.002
   lambda_one_shot_bond_ce: 1.0
-  lambda_reaction_mode_ce: 0.0
-  lambda_reaction_mode_consistency: 0.0
-  lambda_reaction_mode_anchor: 0.0
-  lambda_ts_feasibility_bce: 0.0
-  ts_feasibility_bce_balance_classes: true
-  ts_contrastive_enabled: false
-  lambda_ts_contrastive: 0.0
-  ts_contrastive_margin: 0.2
   ts_skip_train_aux_metrics: false
   ts_geometry_positive_only: true
-  ts_negative_copy_enabled: false
-  lambda_ts_negative_copy: 0.0
-  ts_contrastive_pairs_per_step_target: 120
-  ts_contrastive_global_pair_count: true
-  ts_contrastive_gather_across_ranks: false
-  ts_contrastive_differentiable_gather: false
   use_min_snr_weight: true
   min_snr_gamma: 5.0
   rec_loss: mse
@@ -209,11 +169,7 @@ loss:
   path_corrector_per_molecule: true
   path_corrector_residual_target_scale_A: 2.0
 train:
-  all_enzyme_feature_dir_fragment: enzyme_pocket128
   output_dir: outputs/ts
-  require_allenzyme_features: true
-  expected_e_res_dim: 1024
-  expected_e_pair_dim: 5
   feature_dims:
     r_atom_dim: 768
     r_pair_dim: 512
@@ -244,32 +200,6 @@ train:
   lr_plateau_min_delta: 0.001
   weight_decay: 0.001
   grad_clip: 1.0
-  require_uniform_ts_supervision: false
-  require_no_ts_candidate_cache: true
-  require_pre_axial_initializer: false
-  require_memres_cross_pair: true
-  require_axial_cross_pair: true
-  require_static_reaction_latent: true
-  require_reaction_latent_no_detach: true
-  require_reaction_attention_nonzero_grad_after_step: 1
-  require_reaction_geometry_nonzero_grad_after_step: 1
-  require_reaction_geo_projection_nonzero_grad_after_step: 2
-  require_axial_cross_pair_nonzero_grad_after_step: 2
-  require_axial_cross_pair_grad_min_norm: 0.0
-  log_axial_cross_pair_grad_metrics: true
-  log_static_reaction_latent_grad_metrics: true
-  cross_pair_padding_zero_tolerance: 0.0
-  axial_residual_padding_zero_tolerance: 0.0
-  cross_pair_transpose_tolerance: 0.0
-  reaction_pair_symmetry_tolerance: 0.0
-  reaction_pair_padding_zero_tolerance: 0.0
-  reaction_pair_diagonal_zero_tolerance: 0.0
-  forbid_init_model_from: true
-  path_corrector_joint_end_to_end: true
-  require_all_non_unizyme_trainable: true
-  allow_frozen_parameter_prefixes:
-  - unizyme_encoder.
-  - enzyme_encoder.
   max_steps: 120000
   log_every: 20
   save_every: 100
@@ -285,11 +215,9 @@ train:
   eval_max_batches: 0
   test_max_batches: 0
   final_test_enabled: false
-  require_split_no_ekey_overlap: false
   eval_seed: 20260705
   inference_eval_enabled: true
   inference_eval_every: 451
-  inference_eval_include_ec_negatives: false
   inference_eval_max_examples: 2048
   inference_eval_ddim_steps: 25
   inference_eval_num_candidates: 4
@@ -301,8 +229,6 @@ train:
   inference_eval_refine_steps: 30
   inference_eval_refine_lr: 0.03
   inference_eval_selector: geometry
-  inference_eval_negative_feasibility_gate: false
-  inference_eval_negative_feasibility_gate_mode: 'off'
   inference_eval_selector_geometry_weight: 1.0
   inference_eval_selector_confidence_weight: 1.0
   inference_eval_score_candidates: false
@@ -323,35 +249,19 @@ train:
   ema_eval: true
   ema_save_best: true
   ema_exact_copy_prefixes: []
-  require_raw_ema_bitwise_equal: false
   auto_resume: false
-  forbid_resume: false
-  allow_same_run_resume_only: true
-  fail_if_existing_checkpoint_without_resume: true
   resume_load_optimizer: true
-  ts_discrimination_eval_enabled: false
-  comment: The residual DDPM, interaction memory, static reaction latent, bond
-    auxiliary head, Corrector, and time gate are jointly trained. GSM energies
-    provide training-only process supervision.
-  require_zero_initialized_residual_gates_after_init: false
-  require_zero_initialized_static_reaction_after_init: false
-  require_zero_initialized_path_corrector_after_init: false
+  comment: The residual DDPM, interaction memory, static reaction latent, bond auxiliary
+    head, Corrector, and time gate are jointly trained. GSM energies provide training-only
+    process supervision.
   path_corrector_lr_mult: 4.0
   path_corrector_gate_lr_mult: 0.5
   path_corrector_separate_grad_clip: true
   path_corrector_core_grad_clip: 1.0
   path_corrector_gate_grad_clip: 0.05
   path_corrector_module_warmup_steps: 0
-  require_path_corrector_core_nonzero_grad_after_step: 1
-  require_path_corrector_gate_nonzero_grad_after_step: 1
-  require_path_corrector_geometry_nonzero_grad_after_step: 1
-  require_path_corrector_geometry_grad_min_norm: 0.0
-  require_path_corrector_grad_min_norm: 0.0
-  log_path_corrector_grad_metrics: true
-  log_path_corrector_geometry_grad_metrics: true
   wandb: false
-  disable_artifact_digests: true
-  require_formal_run_manifest: false
+  sync_feature_dims: false
 ddp:
   backend: nccl
   find_unused_parameters: true

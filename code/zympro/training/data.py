@@ -26,7 +26,7 @@ from zympro.models.feature_extractors import (
     FrozenReactantConfig,
     FrozenReactantUniMolEncoder,
 )
-from zympro.training.path_corrector_data import VerifiedPathCache
+from zympro.training.path_corrector_data import PathCache
 from zympro.training.discriminator_protocol import load_split_negative_pool
 from zympro.training.feature_tables import EnzymeFeatureTable, ReactantFeatureTable
 
@@ -702,11 +702,9 @@ class Q15Stage1Dataset(Dataset):
         self.residual_target_scale_A = None if residual_target_scale_A is None else float(residual_target_scale_A)
         self.corrector_path_cache_required = bool(corrector_path_cache_required)
         self.corrector_path_cache = (
-            VerifiedPathCache(
+            PathCache(
                 corrector_path_manifest,
-                expected_sha256=corrector_path_manifest_sha256,
                 require_cache_files=self.corrector_path_cache_required,
-                require_expected_sha256=self.corrector_path_cache_required,
             )
             if corrector_path_manifest
             else None

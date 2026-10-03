@@ -29,7 +29,6 @@ model:
   freeze_parameter_prefixes:
   - memory.
   - ts.
-  - ts_feasibility_head.
   strict_frozen_prefix_load: false
   reactant_encoder_mode: cached
   freeze_shared_encoder: true
@@ -53,8 +52,6 @@ model:
   predict_type: x0_residual
   residual_target_scale_A: 2.0
   use_self_conditioning: true
-  use_ts_feasibility_head: false
-  use_product_reaction_center_head: false
   use_product_smiles_decoder: true
   use_product_smiles_token_encoder: true
   product_smiles_memory_mode: atom_only
@@ -120,7 +117,6 @@ loss:
 train:
   task: product_smiles
   output_dir: outputs/uspto_pretrain
-  require_allenzyme_features: false
   frozen_eval_module_prefixes:
   - memory
   - ts
@@ -162,11 +158,6 @@ train:
   grad_clip: 1.0
   max_steps: 0
   log_every: 20
-  log_product_grad_metrics: true
-  log_product_grad_until_step: 4
-  log_product_grad_prefixes:
-  - product_smiles_token_encoder.
-  - product_smiles_decoder.
   save_every: 1000
   eval_every: 1000
   keep_checkpoints: 4

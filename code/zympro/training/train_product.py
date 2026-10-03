@@ -4,14 +4,11 @@ import argparse
 import glob as globlib
 import hashlib
 import inspect
-import io
 import json
 import math
 import os
 import re
-import sqlite3
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -21,48 +18,12 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import ConcatDataset, DataLoader, Dataset, Sampler, Subset
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 from torch.utils.data.distributed import DistributedSampler
 
-from zympro.models.product_ar_edit_decoder import (
-    AR_ACTION_ATOM,
-    AR_ACTION_BOND,
-    AR_ACTION_CHARGE,
-    AR_ACTION_CHIRAL,
-    AR_ACTION_EXPLICIT_H,
-    AR_NUM_ACTIONS,
-    AR_ACTION_STEREO,
-    AR_ACTION_STOP,
-    FLAT_ACTION_TOKENS,
-    FLAT_TOKEN_ATOM_REF,
-    FLAT_TOKEN_BOND,
-    FLAT_TOKEN_CHARGE,
-    FLAT_TOKEN_CHIRAL,
-    FLAT_TOKEN_DROP,
-    FLAT_TOKEN_EXPLICIT_H,
-    FLAT_TOKEN_STEREO,
-    FLAT_TOKEN_STOP,
-)
-from zympro.models.product_smiles_decoder import (
-    PRODUCT_SMILES_VOCAB_SIZE,
-    SMILES_BOS_TOKEN_ID,
-    SMILES_EOS_TOKEN_ID,
-    SMILES_PAD_TOKEN_ID,
-    SMILES_UNK_TOKEN_ID,
-    configure_molecular_transformer_vocab,
-    decode_product_smiles_token_ids,
-    encode_product_smiles,
-    normalize_smiles_tokenizer,
-    product_smiles_token_text,
-    product_smiles_vocab_size,
-    smiles_lexical_allowed_mask,
-    smiles_lexical_allowed_mask_from_state,
-    smiles_lexical_state_from_tokens,
-    smiles_lexical_state_update,
-    tokenize_product_smiles,
-)
+from zympro.models.product_smiles_decoder import SMILES_BOS_TOKEN_ID, SMILES_EOS_TOKEN_ID, SMILES_PAD_TOKEN_ID, SMILES_UNK_TOKEN_ID, configure_molecular_transformer_vocab, decode_product_smiles_token_ids, encode_product_smiles, normalize_smiles_tokenizer, product_smiles_token_text, product_smiles_vocab_size, smiles_lexical_allowed_mask, smiles_lexical_allowed_mask_from_state, smiles_lexical_state_from_tokens, smiles_lexical_state_update, tokenize_product_smiles
 from zympro.models.q15_model import ZymProModel
-from zympro.models.symmetry import make_offdiag_mask, sample_symmetric_noise, symmetrize_zero_diagonal
+from zympro.models.symmetry import make_offdiag_mask
 from zympro.training.data import (
     Q15FixedSplitConcatDataset,
     Q15Stage1Dataset,
@@ -70,664 +31,11 @@ from zympro.training.data import (
     build_external_q15_dataset,
     q15_stage1_collate,
 )
-from zympro.training.losses import (
-    compute_product_ar_edit_loss,
-    compute_product_bond_loss,
-    compute_product_geometry_loss,
-    compute_ts_training_losses,
-)
-from zympro.training.product_edit_ops import (
-    ProductEdit,
-    canonical_full_product_smiles_from_mapped,
-    canonical_product_smiles_from_edits,
-    canonical_product_smiles_from_mapped,
-    edits_to_ar_tensors,
-    ensure_dense_product_ar_labels,
-    gold_edits_from_mapped_reaction,
-)
-from zympro.training.train_ts import (
-    CompositeOptimizer,
-    append_event,
-    assert_all_non_unizyme_trainable,
-    assert_trainable_unimol2_ready,
-    cleanup_distributed,
-    configured_feature_dims,
-    enforce_unimol2_raw_batch,
-    infer_dims,
-    latest_checkpoint,
-    load_config,
-    pad_batch_feature_dims,
-    prune_checkpoints,
-    rank0_print,
-    scheduled_lr,
-    seed_all,
-    set_training_mode_with_frozen_eval,
-    set_optimizer_lr,
-    setup_distributed,
-    split_indices_for_dataset,
-    synchronize_feature_dims,
-    to_device,
-    unimol2_grad_metrics,
-    _raw_unimol2_available_fraction,
-    wandb_numeric_payload,
-    zero_force_use_loss,
-)
+from zympro.training.smiles import canonical_product_smiles
+from zympro.training.train_ts import CompositeOptimizer, append_event, cleanup_distributed, configured_feature_dims, infer_dims, latest_checkpoint, load_config, pad_batch_feature_dims, prune_checkpoints, rank0_print, scheduled_lr, seed_all, set_training_mode_with_frozen_eval, setup_distributed, split_indices_for_dataset, synchronize_feature_dims, to_device, unimol2_grad_metrics, _raw_unimol2_available_fraction, wandb_numeric_payload, zero_force_use_loss
 
 
-BOND_METRIC_KEYS = (
-    "loss",
-    "loss_product_bond_total",
-    "loss_ts_aux",
-    "ts_aux_has_ts_rate",
-    "ts_aux_loss_ts_rec",
-    "ts_aux_loss_delta",
-    "ts_aux_loss_ts_ddpm",
-    "ts_aux_loss_lddt",
-    "ts_aux_model_minus_reactant_copy_rmse_A",
-    "loss_bond_ce",
-    "loss_change_bce",
-    "loss_candidate_bond_ce",
-    "loss_candidate_change_bce",
-    "loss_pair_ranking",
-    "loss_editset_ranking",
-    "loss_pool_coverage",
-    "loss_typed_pool_coverage",
-    "loss_product_editset_action_ce",
-    "loss_product_editset_typed_count_ce",
-    "loss_product_editset_typed_count_expectation",
-    "loss_product_editset_typed_count_asym_expectation",
-    "loss_product_editset_pair_set_count_ce",
-    "loss_product_editset_pair_set_count_expectation",
-    "loss_product_editset_pair_set_count_asym_expectation",
-    "loss_product_editset_pair_coverage",
-    "loss_product_editset_typed_pair_coverage",
-    "loss_product_editset_topcount_pair_coverage",
-    "loss_product_editset_typed_topcount_pair_coverage",
-    "loss_product_editset_gold_pair_nll",
-    "loss_product_editset_typed_gold_pair_nll",
-    "loss_product_editset_listwise",
-    "loss_product_editset_candidate_set_exact",
-    "product_editset_action_acc",
-    "product_editset_action_changed_acc",
-    "product_editset_typed_count_mae",
-    "product_editset_typed_count_pred_mean",
-    "product_editset_typed_count_expected_mae",
-    "product_editset_typed_count_expected_mean",
-    "product_editset_typed_count_true_mean",
-    "product_editset_pair_set_count_mae",
-    "product_editset_pair_set_count_pred_mean",
-    "product_editset_pair_set_count_expected_mae",
-    "product_editset_pair_set_count_expected_mean",
-    "product_editset_decode_typed_count_pred_mean",
-    "product_editset_decode_count_fallback_rate",
-    "product_editset_top1_exact_match",
-    "product_editset_top1_count_window_exact_match",
-    "product_editset_count_window_decode_typed_count_pred_mean",
-    "product_editset_oracle_count_exact_match",
-    "product_editset_pairset_oracle_exact_match",
-    "product_editset_listwise_margin",
-    "product_editset_candidate_set_top1_exact_match",
-    "product_editset_candidate_set_top5_exact_match",
-    "product_editset_candidate_set_top16_exact_match",
-    "product_editset_candidate_set_top32_exact_match",
-    "product_editset_candidate_set_oracle_exact_match",
-    "product_editset_candidate_set_pairset_oracle_exact_match",
-    "product_editset_candidate_set_count_oracle_exact_match",
-    "product_editset_candidate_set_num_candidates_mean",
-    "product_editset_candidate_set_positive_rate",
-    "product_editset_candidate_set_scoregrid_best_top1_exact_match",
-    "product_editset_candidate_set_scoregrid_best_top5_exact_match",
-    "product_editset_candidate_set_scoregrid_best_index",
-    "product_editset_candidate_set_scoregrid_best_minus_primary_top1",
-    "product_editset_pool_gold_pair_recall_top64",
-    "product_editset_pool_all_gold_in_top64",
-    "product_editset_pool_gold_pair_recall_top128",
-    "product_editset_pool_all_gold_in_top128",
-    "product_editset_pool_gold_pair_recall_top256",
-    "product_editset_pool_all_gold_in_top256",
-    "product_editset_pool_gold_pair_rank_p95",
-    "product_editset_pool_hardnll_gold_pair_rank_mean",
-    "product_editset_pool_hardnll_gold_pair_rank_p95",
-    "product_editset_pool_hardnll_gold_pair_top1_rate",
-    "product_editset_typed_formed_gold_pair_recall_top64",
-    "product_editset_typed_formed_all_gold_in_top64",
-    "product_editset_typed_formed_gold_pair_recall_top128",
-    "product_editset_typed_formed_all_gold_in_top128",
-    "product_editset_typed_formed_gold_pair_recall_top256",
-    "product_editset_typed_formed_all_gold_in_top256",
-    "product_editset_typed_formed_gold_pair_rank_p95",
-    "product_editset_typed_formed_hardnll_gold_pair_rank_mean",
-    "product_editset_typed_formed_hardnll_gold_pair_rank_p95",
-    "product_editset_typed_formed_hardnll_gold_pair_top1_rate",
-    "product_editset_typed_broken_gold_pair_recall_top64",
-    "product_editset_typed_broken_all_gold_in_top64",
-    "product_editset_typed_broken_gold_pair_recall_top128",
-    "product_editset_typed_broken_all_gold_in_top128",
-    "product_editset_typed_broken_gold_pair_recall_top256",
-    "product_editset_typed_broken_all_gold_in_top256",
-    "product_editset_typed_broken_gold_pair_rank_p95",
-    "product_editset_typed_broken_hardnll_gold_pair_rank_mean",
-    "product_editset_typed_broken_hardnll_gold_pair_rank_p95",
-    "product_editset_typed_broken_hardnll_gold_pair_top1_rate",
-    "product_editset_typed_order_gold_pair_recall_top64",
-    "product_editset_typed_order_all_gold_in_top64",
-    "product_editset_typed_order_gold_pair_recall_top128",
-    "product_editset_typed_order_all_gold_in_top128",
-    "product_editset_typed_order_gold_pair_recall_top256",
-    "product_editset_typed_order_all_gold_in_top256",
-    "product_editset_typed_order_gold_pair_rank_p95",
-    "product_editset_typed_order_hardnll_gold_pair_rank_mean",
-    "product_editset_typed_order_hardnll_gold_pair_rank_p95",
-    "product_editset_typed_order_hardnll_gold_pair_top1_rate",
-    "product_editset_topcount_gold_pair_recall_topcount",
-    "product_editset_topcount_all_gold_in_topcount",
-    "product_editset_topcount_gold_pair_rank_p95",
-    "product_editset_typed_formed_topcount_gold_pair_recall_topcount",
-    "product_editset_typed_formed_topcount_all_gold_in_topcount",
-    "product_editset_typed_formed_topcount_gold_pair_rank_p95",
-    "product_editset_typed_broken_topcount_gold_pair_recall_topcount",
-    "product_editset_typed_broken_topcount_all_gold_in_topcount",
-    "product_editset_typed_broken_topcount_gold_pair_rank_p95",
-    "product_editset_typed_order_topcount_gold_pair_recall_topcount",
-    "product_editset_typed_order_topcount_all_gold_in_topcount",
-    "product_editset_typed_order_topcount_gold_pair_rank_p95",
-    "pool_gold_pair_recall_top64",
-    "pool_all_gold_in_top64",
-    "pool_gold_pair_recall_top128",
-    "pool_all_gold_in_top128",
-    "pool_gold_pair_rank_p95",
-    "typed_formed_gold_pair_recall_top64",
-    "typed_formed_all_gold_in_top64",
-    "typed_formed_gold_pair_recall_top128",
-    "typed_formed_all_gold_in_top128",
-    "typed_formed_gold_pair_rank_p95",
-    "typed_broken_gold_pair_recall_top64",
-    "typed_broken_all_gold_in_top64",
-    "typed_broken_gold_pair_recall_top128",
-    "typed_broken_all_gold_in_top128",
-    "typed_broken_gold_pair_rank_p95",
-    "typed_order_gold_pair_recall_top64",
-    "typed_order_all_gold_in_top64",
-    "typed_order_gold_pair_recall_top128",
-    "typed_order_all_gold_in_top128",
-    "typed_order_gold_pair_rank_p95",
-    "loss_formed_change_bce",
-    "loss_formed_type_ce",
-    "loss_explicit_change_bce",
-    "change_score_explicit_used",
-    "change_score_action_used",
-    "loss_edit_action_ce",
-    "edit_action_acc",
-    "edit_action_formed_precision",
-    "edit_action_formed_recall",
-    "edit_action_pred_formed_rate",
-    "loss_dense_oracle_set",
-    "loss_dense_oracle_class",
-    "dense_oracle_set_proxy",
-    "dense_pair_pool_oracle",
-    "dense_oracle_class_ok",
-    "product_bond_corruption_rate",
-    "product_delta_state_corruption_rate",
-    "product_delta_state_edit_rate",
-    "product_delta_state_edit_mass",
-    "product_bond_keep_prob",
-    "product_train_reactant_state_used",
-    "product_ts_guidance_used",
-    "loss_product_ar_total",
-    "loss_product_ar_flat_token_ce",
-    "loss_product_ar_flat_pointer_ce",
-    "loss_product_ar_flat_pair_ce",
-    "loss_product_ar_pointer_dynamic_ce",
-    "loss_product_ar_pair_dynamic_ce",
-    "loss_product_ar_action_ce",
-    "loss_product_ar_stop_ce",
-    "loss_product_ar_pair_locus_ce",
-    "loss_product_ar_atom_locus_ce",
-    "loss_product_ar_value_ce",
-    "loss_product_ar_explicit_h_value_ce",
-    "loss_product_ar_quality_bce",
-    "loss_product_ar_rc_bce",
-    "loss_product_component_ce",
-    "loss_product_ar_pair_prior_bce",
-    "loss_product_ar_pair_prior_listwise",
-    "loss_product_ar_atom_prior_bce",
-    "loss_product_ar_atom_prior_listwise",
-    "loss_product_ar_fused_pair_action_ce",
-    "product_ar_flat_token_acc",
-    "product_ar_flat_pointer_acc",
-    "product_ar_flat_pair_acc",
-    "product_ar_flat_token_count_mean",
-    "product_ar_value_as_head_used",
-    "product_ar_order_agnostic_used",
-    "product_ar_stop_when_done_used",
-    "product_ar_pointer_dynamic_acc",
-    "product_ar_pair_dynamic_acc",
-    "product_ar_action_acc",
-    "product_ar_edit_action_acc",
-    "product_ar_stop_acc",
-    "product_ar_pair_locus_acc",
-    "product_ar_atom_locus_acc",
-    "product_ar_value_acc",
-    "product_ar_rc_F1",
-    "product_ar_rc_precision",
-    "product_ar_rc_recall",
-    "product_ar_rc_positive_rate",
-    "product_ar_rc_pred_rate",
-    "product_ar_rc_topk_recall",
-    "product_ar_rc_gate_allowed_rate",
-    "product_ar_rc_gate_train_allowed_rate",
-    "product_ar_rc_gate_gold_recall",
-    "product_ar_rc_pair_gate_allowed_rate",
-    "product_ar_rc_pair_gate_gold_recall",
-    "product_ar_rc_bias_used",
-    "product_ar_rc_bias_weight",
-    "product_ar_rc_atom_bias_weight",
-    "product_ar_rc_pair_bias_weight",
-    "product_ar_no_repeat_action_pair_used",
-    "product_ar_no_repeat_action_pair_blocked",
-    "product_ar_no_repeat_action_pair_label_violations",
-    "product_ar_no_repeat_action_atom_used",
-    "product_ar_no_repeat_action_atom_blocked",
-    "product_ar_no_repeat_action_atom_label_violations",
-    "product_component_acc",
-    "product_component_largest_baseline_acc",
-    "product_component_non_largest_rate",
-    "product_component_hard_acc",
-    "product_component_valid_components_mean",
-    "product_ar_pair_prior_F1",
-    "product_ar_pair_prior_precision",
-    "product_ar_pair_prior_recall",
-    "product_ar_pair_prior_positive_rate",
-    "product_ar_pair_prior_pred_rate",
-    "product_ar_pair_prior_top1_acc",
-    "product_ar_pair_prior_topk_recall",
-    "product_ar_atom_prior_F1",
-    "product_ar_atom_prior_precision",
-    "product_ar_atom_prior_recall",
-    "product_ar_atom_prior_positive_rate",
-    "product_ar_atom_prior_pred_rate",
-    "product_ar_atom_prior_top1_acc",
-    "product_ar_atom_prior_topk_recall",
-    "product_ar_fused_pair_action_acc",
-    "product_ar_fused_pair_action_steps",
-    "product_ar_pair_action_bias_used",
-    "product_ar_pair_action_bias_mean",
-    "product_ar_valid_steps",
-    "product_ar_flat_token_steps",
-    "product_ar_pointer_steps",
-    "product_ar_pair_steps",
-    "product_ar_edit_steps",
-    "product_ar_explicit_h_steps",
-    "product_ar_gold_bond_steps",
-    "product_ar_gold_charge_steps",
-    "product_ar_gold_chiral_steps",
-    "product_ar_gold_stereo_steps",
-    "product_ar_gold_drop_steps",
-    "product_ar_gold_explicit_h_steps",
-    "product_ar_pred_stop_steps",
-    "product_ar_pred_bond_steps",
-    "product_ar_pred_charge_steps",
-    "product_ar_pred_chiral_steps",
-    "product_ar_pred_stereo_steps",
-    "product_ar_pred_drop_steps",
-    "product_ar_pred_explicit_h_steps",
-    "product_ar_scheduled_sampling_prob",
-    "product_ar_flat_teacher_steps_used",
-    "product_ar_teacher_steps_used",
-    "product_ar_mapped_label_available",
-    "product_ar_mapped_label_success",
-    "product_ar_smiles_top1_exact",
-    "product_ar_smiles_top5_exact",
-    "product_ar_smiles_valid_rate",
-    "product_ar_decode_stop_rate",
-    "product_ar_decode_len_mean",
-    "product_ar_decode_candidate_mean",
-    "product_ar_largest_component_top1_exact",
-    "product_ar_largest_component_top5_exact",
-    "product_ar_largest_component_valid_rate",
-    "product_ar_component_decode_used_rate",
-    "product_ar_decode_examples",
-    "loss_product_smiles_ce",
-    "loss_product_smiles_copy_gate_mean",
-    "loss_product_smiles_copy_neg_bce",
-    "loss_product_smiles_rc_bce",
-    "loss_product_smiles_candidate_scorer_bce",
-    "loss_product_smiles_candidate_scorer_list_ce",
-    "product_smiles_candidate_scorer_acc",
-    "product_smiles_candidate_scorer_top1_acc",
-    "product_smiles_candidate_scorer_positive_rank_mean",
-    "product_smiles_candidate_scorer_pos_score",
-    "product_smiles_candidate_scorer_neg_score",
-    "product_smiles_candidate_scorer_negatives_mean",
-    "product_smiles_token_acc",
-    "product_smiles_stereo_token_acc",
-    "product_smiles_stereo_token_rate",
-    "product_smiles_seq_exact",
-    "product_smiles_rc_F1",
-    "product_smiles_rc_precision",
-    "product_smiles_rc_recall",
-    "product_smiles_rc_positive_rate",
-    "product_smiles_rc_pred_rate",
-    "product_smiles_rc_topk_recall",
-    "product_smiles_has_supervision_rate",
-    "product_smiles_teacher_steps_used",
-    "product_smiles_eos_acc",
-    "product_smiles_eos_topk_acc",
-    "product_smiles_eos_mean_rank",
-    "product_smiles_eos_target_rate",
-    "product_smiles_eos_pred_rate",
-    "product_smiles_top1_exact",
-    "product_smiles_top3_exact",
-    "product_smiles_top5_exact",
-    "product_smiles_beam_oracle_exact",
-    "product_smiles_valid_rate",
-    "product_smiles_decode_len_mean",
-    "product_smiles_decode_candidate_mean",
-    "product_smiles_decode_examples",
-    "product_smiles_copy_gate_mean",
-    "product_smiles_copy_gate_cap",
-    "product_smiles_copy_neg_target_rate",
-    "product_smiles_copyable_target_rate",
-    "product_enzyme_adapter_atom_gate",
-    "product_enzyme_adapter_pair_gate",
-    "product_atom_source_adapter_gate",
-    "product_smiles_source_graph_gate",
-    "product_smiles_source_aligned_token_rate",
-    "product_smiles_source_pair_bias_gate",
-    "product_smiles_source_aligned_pair_rate",
-    "token_ts_bias_gate",
-    "token_ts_bias_abs_mean",
-    "token_ts_valid_pair_fraction",
-    "token_atom_aligned_fraction",
-    "token_atom_init_gate",
-    "token_enzyme_gate",
-    "enzyme_token_fraction",
-    "token_enzyme_bias_gate",
-    "token_enzyme_bias_abs_mean",
-    "token_enzyme_valid_pair_fraction",
-    "token_enzyme_ee_bias_gate",
-    "token_enzyme_ee_bias_abs_mean",
-    "token_enzyme_ee_valid_pair_fraction",
-    "loss_product_set_total",
-    "loss_product_set_action_ce",
-    "loss_product_set_atom_ce",
-    "loss_product_set_pair_ce",
-    "loss_product_set_value_ce",
-    "loss_product_set_count",
-    "loss_product_set_gold_nll",
-    "loss_product_set_rc_bce",
-    "product_set_action_acc",
-    "product_set_atom_acc",
-    "product_set_pair_acc",
-    "product_set_value_acc",
-    "product_set_rc_F1",
-    "product_set_rc_precision",
-    "product_set_rc_recall",
-    "product_set_rc_positive_rate",
-    "product_set_rc_pred_rate",
-    "product_set_rc_topk_recall",
-    "product_set_gold_edits",
-    "product_set_matched_edits",
-    "product_set_noedit_pred_rate",
-    "product_set_count_pred",
-    "product_set_count_argmax",
-    "product_set_count_abs_error",
-    "product_set_smiles_top1_exact",
-    "product_set_smiles_top5_exact",
-    "product_set_smiles_valid_rate",
-    "product_set_decode_candidate_mean",
-    "product_set_decode_edit_mean",
-    "product_set_decode_examples",
-    "loss_product_delta_action_ce",
-    "product_delta_action_acc",
-    "product_delta_action_changed_acc",
-    "product_delta_action_edit_precision",
-    "product_delta_action_edit_recall",
-    "product_delta_action_edit_F1",
-    "product_delta_action_target_edit_rate",
-    "product_delta_action_pred_edit_rate",
-    "candidate_pair_rate",
-    "candidate_positive_rate",
-    "hard_negative_rate",
-    "candidate_recall",
-    "bond_acc",
-    "change_F1",
-    "change_precision",
-    "change_recall",
-    "change_tp",
-    "change_fp",
-    "change_fn",
-    "change_F1_threshold_best",
-    "change_precision_threshold_best",
-    "change_recall_threshold_best",
-    "change_threshold_best",
-    "matrix_exact_match_argmax",
-    "matrix_exact_match_threshold_best",
-    "matrix_exact_match_threshold_exact_best",
-    "change_F1_threshold_exact_best",
-    "change_precision_threshold_exact_best",
-    "change_recall_threshold_exact_best",
-    "change_threshold_exact_best",
-    "change_count_mae",
-    "change_count_mae_threshold_best",
-    "change_count_mae_threshold_exact_best",
-    "formed_precision_threshold_best",
-    "formed_recall_threshold_best",
-    "broken_precision_threshold_best",
-    "broken_recall_threshold_best",
-    "order_precision_threshold_best",
-    "order_recall_threshold_best",
-    "topk_k4_precision",
-    "topk_k4_recall",
-    "topk_k4_F1",
-    "topk_k4_matrix_exact_match",
-    "topk_k4_change_count_mae",
-    "topk_k4_formed_precision",
-    "topk_k4_formed_recall",
-    "topk_k4_broken_precision",
-    "topk_k4_broken_recall",
-    "topk_k4_order_precision",
-    "topk_k4_order_recall",
-    "topk_k8_precision",
-    "topk_k8_recall",
-    "topk_k8_F1",
-    "topk_k8_matrix_exact_match",
-    "topk_k8_change_count_mae",
-    "topk_k8_formed_precision",
-    "topk_k8_formed_recall",
-    "topk_k8_broken_precision",
-    "topk_k8_broken_recall",
-    "topk_k8_order_precision",
-    "topk_k8_order_recall",
-    "topk_k16_precision",
-    "topk_k16_recall",
-    "topk_k16_F1",
-    "topk_k16_matrix_exact_match",
-    "topk_k16_change_count_mae",
-    "topk_k16_formed_precision",
-    "topk_k16_formed_recall",
-    "topk_k16_broken_precision",
-    "topk_k16_broken_recall",
-    "topk_k16_order_precision",
-    "topk_k16_order_recall",
-    "topk_k32_precision",
-    "topk_k32_recall",
-    "topk_k32_F1",
-    "topk_k32_matrix_exact_match",
-    "topk_k32_change_count_mae",
-    "topk_k32_formed_precision",
-    "topk_k32_formed_recall",
-    "topk_k32_broken_precision",
-    "topk_k32_broken_recall",
-    "topk_k32_order_precision",
-    "topk_k32_order_recall",
-    "formed_recall",
-    "formed_precision",
-    "broken_recall",
-    "broken_precision",
-    "order_change_recall",
-    "order_change_precision",
-    "change_positive_rate",
-    "pred_changed_rate",
-    "pred_formed_rate",
-    "pred_broken_rate",
-    "pred_order_change_rate",
-    "pred_bond_rate",
-    "target_bond_rate",
-    "formed_pair_count",
-    "broken_pair_count",
-    "valid_pair_count",
-    "loss_product_rc_bce",
-    "product_rc_F1",
-    "product_rc_acc",
-    "product_rc_balanced_acc",
-    "product_rc_precision",
-    "product_rc_recall",
-    "product_rc_positive_rate",
-    "product_rc_pred_rate",
-    "loss_product_charge_ce",
-    "product_charge_acc",
-    "product_charge_changed_acc",
-    "product_charge_mae",
-    "loss_product_change_count",
-    "loss_count_budget",
-    "product_change_count_mae",
-    "product_count_budget_hit_rate",
-    "product_change_count_pred_mean",
-    "product_change_count_true_mean",
-    "loss_product_typed_change_count",
-    "loss_typed_count_budget",
-    "product_typed_change_count_mae",
-    "product_typed_count_budget_hit_rate",
-    "product_typed_formed_count_mae",
-    "product_typed_broken_count_mae",
-    "product_typed_order_count_mae",
-    "product_typed_change_count_pred_mean",
-    "product_typed_change_count_true_mean",
-    "loss_product_degree_change",
-    "loss_degree_consistency",
-    "loss_product_quality_score",
-    "loss_product_quality_exact",
-    "loss_product_pair_quality",
-    "product_quality_score_mae",
-    "product_quality_score_pred_mean",
-    "product_quality_score_target_mean",
-    "product_quality_exact_pred_mean",
-    "product_quality_exact_target_rate",
-    "product_pair_quality_acc",
-    "product_pair_quality_changed_acc",
-    "product_pair_quality_pred_mean",
-    "product_pair_quality_target_mean",
-    "loss_reactant_start",
-    "reactant_start_change_F1",
-    "reactant_start_change_F1_threshold_best",
-    "reactant_start_matrix_exact_match_threshold_best",
-    "reactant_start_keep_prob",
-    "reactant_start_aux_used",
-    "loss_rollout_prefix",
-    "rollout_prefix_used",
-    "rollout_prefix_steps",
-    "rollout_prefix_change_F1",
-    "rollout_prefix_change_F1_threshold_best",
-    "rollout_prefix_matrix_exact_match_threshold_best",
-    "rollout_prefix_keep_prob",
-    "rollout_prefix_state_acc",
-    "rollout_prefix_state_changed_rate",
-    "degree_change_mae",
-    "degree_consistency_mae",
-    "degree_consistency_violation_rate",
-    "adaptive_k_precision",
-    "adaptive_k_recall",
-    "adaptive_k_F1",
-    "adaptive_k_matrix_exact_match",
-    "adaptive_k_change_count_mae",
-    "adaptive_k_mean_k",
-    "adaptive_k_formed_precision",
-    "adaptive_k_formed_recall",
-    "adaptive_k_broken_precision",
-    "adaptive_k_broken_recall",
-    "adaptive_k_order_precision",
-    "adaptive_k_order_recall",
-    "adaptive_expected_k_precision",
-    "adaptive_expected_k_recall",
-    "adaptive_expected_k_F1",
-    "adaptive_expected_k_matrix_exact_match",
-    "adaptive_expected_k_change_count_mae",
-    "adaptive_expected_k_mean_k",
-    "adaptive_expected_k_formed_precision",
-    "adaptive_expected_k_formed_recall",
-    "adaptive_expected_k_broken_precision",
-    "adaptive_expected_k_broken_recall",
-    "adaptive_expected_k_order_precision",
-    "adaptive_expected_k_order_recall",
-    "adaptive_head_k_precision",
-    "adaptive_head_k_recall",
-    "adaptive_head_k_F1",
-    "adaptive_head_k_matrix_exact_match",
-    "adaptive_head_k_change_count_mae",
-    "adaptive_head_k_mean_k",
-    "adaptive_head_k_formed_precision",
-    "adaptive_head_k_formed_recall",
-    "adaptive_head_k_broken_precision",
-    "adaptive_head_k_broken_recall",
-    "adaptive_head_k_order_precision",
-    "adaptive_head_k_order_recall",
-    "typed_adaptive_k_precision",
-    "typed_adaptive_k_recall",
-    "typed_adaptive_k_F1",
-    "typed_adaptive_k_matrix_exact_match",
-    "typed_adaptive_k_change_count_mae",
-    "typed_adaptive_k_mean_k",
-    "typed_adaptive_k_formed_mean_k",
-    "typed_adaptive_k_broken_mean_k",
-    "typed_adaptive_k_order_mean_k",
-    "typed_adaptive_k_formed_precision",
-    "typed_adaptive_k_formed_recall",
-    "typed_adaptive_k_broken_precision",
-    "typed_adaptive_k_broken_recall",
-    "typed_adaptive_k_order_precision",
-    "typed_adaptive_k_order_recall",
-    "typed_oracle_k_precision",
-    "typed_oracle_k_recall",
-    "typed_oracle_k_F1",
-    "typed_oracle_k_matrix_exact_match",
-    "typed_oracle_k_change_count_mae",
-    "typed_oracle_k_mean_k",
-    "typed_oracle_k_formed_mean_k",
-    "typed_oracle_k_broken_mean_k",
-    "typed_oracle_k_order_mean_k",
-    "typed_oracle_k_formed_precision",
-    "typed_oracle_k_formed_recall",
-    "typed_oracle_k_broken_precision",
-    "typed_oracle_k_broken_recall",
-    "typed_oracle_k_order_precision",
-    "typed_oracle_k_order_recall",
-    "editset_top1_exact_match",
-    "editset_topn_exact_match",
-    "editset_top16_exact_match",
-    "editset_pool_oracle_exact_possible",
-    "editset_num_candidates_mean",
-    "editset_constrained_top1_exact_match",
-    "editset_constrained_topn_exact_match",
-    "editset_constrained_top16_exact_match",
-    "editset_constrained_change_precision",
-    "editset_constrained_change_recall",
-    "editset_constrained_change_F1",
-    "editset_constrained_change_count_mae",
-    "editset_constrained_valence_violation",
-    "editset_constrained_mean_k",
-    "editset_constrained_num_candidates_mean",
-    "editset_constrained_gold_count_in_search",
-    "editset_constrained_pool_gold_pairs",
-)
-
-BOND_RAW_SUM_KEYS = frozenset(
-    {
-        "change_tp",
-        "change_fp",
-        "change_fn",
-    }
-)
+PRODUCT_METRIC_KEYS = ('loss', 'product_ar_smiles_top1_exact', 'product_ar_smiles_top5_exact', 'product_ar_smiles_valid_rate', 'loss_product_smiles_ce', 'loss_product_smiles_copy_gate_mean', 'loss_product_smiles_copy_neg_bce', 'loss_product_smiles_rc_bce', 'loss_product_smiles_candidate_scorer_bce', 'loss_product_smiles_candidate_scorer_list_ce', 'product_smiles_candidate_scorer_acc', 'product_smiles_candidate_scorer_top1_acc', 'product_smiles_candidate_scorer_positive_rank_mean', 'product_smiles_candidate_scorer_pos_score', 'product_smiles_candidate_scorer_neg_score', 'product_smiles_candidate_scorer_negatives_mean', 'product_smiles_token_acc', 'product_smiles_stereo_token_acc', 'product_smiles_stereo_token_rate', 'product_smiles_seq_exact', 'product_smiles_rc_F1', 'product_smiles_rc_precision', 'product_smiles_rc_recall', 'product_smiles_rc_positive_rate', 'product_smiles_rc_pred_rate', 'product_smiles_rc_topk_recall', 'product_smiles_has_supervision_rate', 'product_smiles_teacher_steps_used', 'product_smiles_eos_acc', 'product_smiles_eos_topk_acc', 'product_smiles_eos_mean_rank', 'product_smiles_eos_target_rate', 'product_smiles_eos_pred_rate', 'product_smiles_top1_exact', 'product_smiles_top3_exact', 'product_smiles_top5_exact', 'product_smiles_beam_oracle_exact', 'product_smiles_valid_rate', 'product_smiles_decode_len_mean', 'product_smiles_decode_candidate_mean', 'product_smiles_decode_examples', 'product_smiles_copy_gate_mean', 'product_smiles_copy_gate_cap', 'product_smiles_copy_neg_target_rate', 'product_smiles_copyable_target_rate', 'product_smiles_source_graph_gate', 'product_smiles_source_aligned_token_rate', 'product_smiles_source_pair_bias_gate', 'product_smiles_source_aligned_pair_rate', 'product_set_smiles_top1_exact', 'product_set_smiles_top5_exact', 'product_set_smiles_valid_rate')
 
 
 def _split_field_values(dataset: Q15Stage1Dataset, indices: list[int], field: str) -> set[str]:
@@ -921,272 +229,11 @@ def select_eval_indices(
     selected = sorted(selected)
     return selected[: int(max_examples)]
 
-PRODUCT_GEOMETRY_METRIC_KEYS = (
-    "loss",
-    "loss_product_rec",
-    "loss_product_delta",
-    "loss_product_ddpm",
-    "loss_product_lddt",
-    "loss_product_bond_geometry",
-    "product_bond_geom_formed_hinge_A",
-    "product_bond_geom_broken_hinge_A",
-    "product_bond_geom_order_hinge_A",
-    "product_bond_geom_pred_changed_rate",
-    "product_dist_mae_A",
-    "product_dist_rmse_A",
-    "product_reactant_copy_rmse_A",
-    "product_model_minus_reactant_copy_rmse_A",
-    "product_symmetry_error",
-    "product_bond_condition_used",
-)
+
+PRODUCT_COMPACT_WANDB_SUFFIXES = frozenset(('step', 'epoch', 'elapsed_sec', 'lr', 'examples', 'loss'))
 
 
-PRODUCT_COMPACT_WANDB_SUFFIXES = frozenset(
-    {
-        "step",
-        "epoch",
-        "elapsed_sec",
-        "lr",
-        "best_metric",
-        "best_step",
-        "early_stop_best_metric",
-        "bad_evals",
-        "improved",
-        "early_stop_improved",
-        "lr_multiplier",
-        "lr_plateau_bad",
-        "lr_plateau_best",
-        "lr_reduced",
-        "examples",
-        "unimol2_raw_available_frac",
-        "unimol2_body_grad_norm",
-        "unimol2_adapter_grad_norm",
-        "unimol2_body_grad_param_count",
-        "unimol2_adapter_grad_param_count",
-        "ts_branch_grad_norm",
-        "ts_branch_grad_param_count",
-        "loss",
-        "loss_product_bond_total",
-        "loss_bond_ce",
-        "loss_product_delta_action_ce",
-        "product_delta_action_acc",
-        "product_delta_action_changed_acc",
-        "product_delta_action_edit_F1",
-        "product_delta_action_target_edit_rate",
-        "product_delta_action_pred_edit_rate",
-        "loss_change_bce",
-        "loss_explicit_change_bce",
-        "loss_product_quality_score",
-        "loss_product_quality_exact",
-        "loss_product_pair_quality",
-        "loss_formed_change_bce",
-        "loss_formed_type_ce",
-        "formed_precision",
-        "formed_recall",
-        "formed_precision_threshold_best",
-        "formed_recall_threshold_best",
-        "broken_precision",
-        "broken_recall",
-        "broken_precision_threshold_best",
-        "broken_recall_threshold_best",
-        "order_change_precision",
-        "order_change_recall",
-        "order_precision_threshold_best",
-        "order_recall_threshold_best",
-        # changed-pair proposer quality
-        "change_F1",
-        "change_precision",
-        "change_recall",
-        "change_F1_threshold_best",
-        "change_precision_threshold_best",
-        "change_recall_threshold_best",
-        "change_threshold_best",
-        "change_global_F1",
-        "change_global_precision",
-        "change_global_recall",
-        "change_count_mae",
-        "change_count_mae_threshold_best",
-        "change_positive_rate",
-        "pred_changed_rate",
-        "topk_k4_F1",
-        "topk_k8_F1",
-        "topk_k16_F1",
-        "adaptive_k_F1",
-        "adaptive_k_precision",
-        "adaptive_k_recall",
-        "adaptive_k_matrix_exact_match",
-        "adaptive_k_change_count_mae",
-        "adaptive_k_mean_k",
-        "matrix_exact_match_argmax",
-        "matrix_exact_match_threshold_best",
-        "bond_acc",
-        "product_bond_corruption_rate",
-        "product_delta_state_corruption_rate",
-        "product_delta_state_edit_rate",
-        "product_bond_keep_prob",
-        "product_train_reactant_state_used",
-        "product_ts_guidance_used",
-        "product_quality_score_mae",
-        "product_quality_score_pred_mean",
-        "product_quality_score_target_mean",
-        "product_quality_exact_pred_mean",
-        "product_quality_exact_target_rate",
-        "product_pair_quality_acc",
-        "product_pair_quality_changed_acc",
-        "product_pair_quality_pred_mean",
-        "product_pair_quality_target_mean",
-        "loss_product_rc_bce",
-        "product_rc_F1",
-        "product_rc_acc",
-        "product_rc_balanced_acc",
-        "product_rc_precision",
-        "product_rc_recall",
-        "product_rc_positive_rate",
-        "loss_product_change_count",
-        "product_change_count_mae",
-        "product_change_count_pred_mean",
-        "product_change_count_true_mean",
-        "loss_product_typed_change_count",
-        "product_typed_change_count_mae",
-        "loss_product_degree_change",
-        "loss_degree_consistency",
-        "degree_change_mae",
-        "degree_consistency_mae",
-        "loss_product_rec",
-        "loss_product_delta",
-        "loss_product_ddpm",
-        "product_dist_rmse_A",
-        "product_dist_mae_A",
-        "infer_product_dist_rmse_A_median",
-        "infer_product_dist_rmse_A_mean",
-    }
-)
-
-
-PRODUCT_CORE_WANDB_SUFFIXES = frozenset(
-    {
-        "step",
-        "epoch",
-        "elapsed_sec",
-        "lr",
-        "best_metric",
-        "best_step",
-        "early_stop_best_metric",
-        "bad_evals",
-        "improved",
-        "early_stop_improved",
-        "lr_reduced",
-        "examples",
-        "unimol2_raw_available_frac",
-        "unimol2_body_grad_norm",
-        "unimol2_adapter_grad_norm",
-        "ts_branch_grad_norm",
-        "product_ar_edit_decoder_grad_norm",
-        "product_rc_head_grad_norm",
-        "loss",
-        "loss_product_bond_total",
-        "loss_bond_ce",
-        "loss_product_delta_action_ce",
-        "product_delta_action_acc",
-        "product_delta_action_changed_acc",
-        "product_delta_action_edit_F1",
-        "loss_change_bce",
-        "loss_product_quality_score",
-        "loss_product_quality_exact",
-        "loss_product_pair_quality",
-        "matrix_exact_match_argmax",
-        "matrix_exact_match_threshold_best",
-        "change_F1_threshold_best",
-        "change_precision_threshold_best",
-        "change_recall_threshold_best",
-        "topk_k8_F1",
-        "bond_acc",
-        "product_bond_corruption_rate",
-        "product_bond_keep_prob",
-        "product_train_reactant_state_used",
-        "product_ts_guidance_used",
-        "product_quality_score_mae",
-        "product_quality_score_pred_mean",
-        "product_quality_score_target_mean",
-        "product_quality_exact_pred_mean",
-        "product_quality_exact_target_rate",
-        "product_pair_quality_acc",
-        "product_pair_quality_changed_acc",
-        "loss_product_ar_total",
-        "loss_product_ar_action_ce",
-        "loss_product_ar_pair_locus_ce",
-        "loss_product_ar_atom_locus_ce",
-        "loss_product_ar_value_ce",
-        "loss_product_ar_explicit_h_value_ce",
-        "loss_product_ar_rc_bce",
-        "loss_product_ar_pair_prior_listwise",
-        "loss_product_ar_atom_prior_listwise",
-        "product_ar_action_acc",
-        "product_ar_pair_locus_acc",
-        "product_ar_atom_locus_acc",
-        "product_ar_value_acc",
-        "product_ar_rc_F1",
-        "product_ar_rc_recall",
-        "product_ar_rc_topk_recall",
-        "product_ar_pair_prior_top1_acc",
-        "product_ar_pair_prior_topk_recall",
-        "product_ar_atom_prior_top1_acc",
-        "product_ar_atom_prior_topk_recall",
-        "product_ar_pair_action_bias_used",
-        "product_ar_pair_action_bias_mean",
-        "product_ar_rc_gate_allowed_rate",
-        "product_ar_rc_gate_train_allowed_rate",
-        "product_ar_rc_gate_gold_recall",
-        "product_ar_rc_pair_gate_allowed_rate",
-        "product_ar_rc_pair_gate_gold_recall",
-        "product_ar_explicit_h_steps",
-        "product_ar_mapped_label_available",
-        "product_ar_mapped_label_success",
-        "product_ar_smiles_top1_exact",
-        "product_ar_smiles_top5_exact",
-        "product_ar_smiles_valid_rate",
-        "product_ar_decode_stop_rate",
-        "product_ar_decode_len_mean",
-        "product_ar_decode_candidate_mean",
-        "product_ar_decode_examples",
-        "loss_product_set_total",
-        "loss_product_set_action_ce",
-        "loss_product_set_atom_ce",
-        "loss_product_set_pair_ce",
-        "loss_product_set_value_ce",
-        "loss_product_set_count",
-        "loss_product_set_gold_nll",
-        "loss_product_set_rc_bce",
-        "product_set_action_acc",
-        "product_set_atom_acc",
-        "product_set_pair_acc",
-        "product_set_value_acc",
-        "product_set_rc_F1",
-        "product_set_rc_recall",
-        "product_set_rc_topk_recall",
-        "product_set_gold_edits",
-        "product_set_matched_edits",
-        "product_set_noedit_pred_rate",
-        "product_set_count_pred",
-        "product_set_count_argmax",
-        "product_set_count_abs_error",
-        "product_set_smiles_top1_exact",
-        "product_set_smiles_top5_exact",
-        "product_set_smiles_valid_rate",
-        "product_set_decode_candidate_mean",
-        "product_set_decode_edit_mean",
-        "product_set_decode_examples",
-        "product_rc_F1",
-        "product_rc_acc",
-        "product_rc_balanced_acc",
-        "product_change_count_mae",
-        "degree_change_mae",
-        "product_dist_rmse_A",
-        "product_dist_mae_A",
-        "infer_product_dist_rmse_A_median",
-        "infer_product_dist_rmse_A_mean",
-    }
-)
+PRODUCT_CORE_WANDB_SUFFIXES = frozenset(('step', 'epoch', 'elapsed_sec', 'lr', 'examples', 'loss', 'product_ar_smiles_top1_exact', 'product_ar_smiles_top5_exact', 'product_ar_smiles_valid_rate', 'product_set_smiles_top1_exact', 'product_set_smiles_top5_exact', 'product_set_smiles_valid_rate'))
 
 PRODUCT_SMILES_CORE_WANDB_PREFIXES = (
     "loss_product_smiles_",
@@ -1337,128 +384,6 @@ def _val_source_key_from_extra_name(name: str) -> str:
     if "rgd1" in lowered:
         return "rgd1"
     return lowered.replace("_val", "")
-
-
-def _metric_float(metrics: dict[str, Any], key: str) -> float | None:
-    value = metrics.get(key)
-    if value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(number) or math.isinf(number):
-        return None
-    return number
-
-
-def _source_loss(metrics: dict[str, Any]) -> float | None:
-    value = _metric_float(metrics, "loss_product_ar_total")
-    if value is not None:
-        return value
-    return _metric_float(metrics, "loss")
-
-
-def _weighted_source_metric(
-    source_metrics: dict[str, dict[str, Any]],
-    weights: dict[str, float],
-    key: str,
-) -> float | None:
-    total_weight = 0.0
-    total_value = 0.0
-    for source, metrics in source_metrics.items():
-        weight = float(weights.get(source, 0.0) or 0.0)
-        if weight <= 0.0:
-            continue
-        value = _source_loss(metrics) if key == "loss" else _metric_float(metrics, key)
-        if value is None:
-            continue
-        total_weight += weight
-        total_value += weight * value
-    if total_weight <= 0.0:
-        return None
-    return total_value / total_weight
-
-
-def build_product_ar_source_val_row(
-    *,
-    main_metrics: dict[str, Any],
-    extra_metrics_by_source: dict[str, dict[str, Any]],
-    train_cfg: dict[str, Any],
-) -> dict[str, float]:
-    source_metrics: dict[str, dict[str, Any]] = {"enzyme": main_metrics}
-    for source, metrics in extra_metrics_by_source.items():
-        if source in {"uspto_mit", "rgd1"}:
-            source_metrics[source] = metrics
-
-    raw_weights = _cfg_mapping(train_cfg.get("val_eval_source_weights", {"enzyme": 2.0, "uspto_mit": 3.0, "rgd1": 1.0}))
-    weights = {
-        "enzyme": _lookup_cfg_number(raw_weights, "enzyme", 2.0),
-        "uspto_mit": _lookup_cfg_number(raw_weights, "uspto_mit", 3.0),
-        "rgd1": _lookup_cfg_number(raw_weights, "rgd1", 1.0),
-    }
-    row: dict[str, float] = {}
-    for source, metrics in source_metrics.items():
-        prefix = f"val/source/{source}"
-        loss_value = _source_loss(metrics)
-        if loss_value is not None:
-            row[f"{prefix}/loss"] = loss_value
-        for key in (
-            "product_ar_smiles_top1_exact",
-            "product_ar_smiles_top5_exact",
-            "product_smiles_top1_exact",
-            "product_smiles_top3_exact",
-            "product_smiles_top5_exact",
-            "product_smiles_beam_oracle_exact",
-            "product_smiles_valid_rate",
-            "product_smiles_eos_acc",
-            "product_smiles_seq_exact",
-            "product_smiles_token_acc",
-            "product_smiles_decode_len_mean",
-            "product_smiles_decode_examples",
-            "product_smiles_decode_performed",
-            "product_smiles_decode_min_token_acc",
-            "product_smiles_decode_skipped_low_token_acc",
-            "product_ts_guidance_used",
-        ):
-            value = _metric_float(metrics, key)
-            if value is not None:
-                row[f"{prefix}/{key}"] = value
-        examples = _metric_float(metrics, "examples")
-        if examples is not None:
-            row[f"{prefix}/examples"] = examples
-
-    aggregate_map = {
-        "val/loss": "loss",
-        "val/product_ar_smiles_top1_exact": "product_ar_smiles_top1_exact",
-        "val/product_ar_smiles_top5_exact": "product_ar_smiles_top5_exact",
-        "val/product_ar_pair_acc": "product_ar_flat_pair_acc",
-        "val/product_ar_pointer_acc": "product_ar_flat_pointer_acc",
-        "val/product_ar_decode_len": "product_ar_decode_len_mean",
-        "val/product_ar_stop_rate": "product_ar_decode_stop_rate",
-        "val/product_smiles_top1_exact": "product_smiles_top1_exact",
-        "val/product_smiles_top3_exact": "product_smiles_top3_exact",
-        "val/product_smiles_top5_exact": "product_smiles_top5_exact",
-        "val/product_smiles_beam_oracle_exact": "product_smiles_beam_oracle_exact",
-        "val/product_smiles_valid_rate": "product_smiles_valid_rate",
-        "val/product_smiles_eos_acc": "product_smiles_eos_acc",
-        "val/product_smiles_seq_exact": "product_smiles_seq_exact",
-        "val/product_smiles_token_acc": "product_smiles_token_acc",
-        "val/product_smiles_decode_len_mean": "product_smiles_decode_len_mean",
-        "val/product_smiles_decode_examples": "product_smiles_decode_examples",
-        "val/product_smiles_decode_performed": "product_smiles_decode_performed",
-        "val/product_smiles_decode_min_token_acc": "product_smiles_decode_min_token_acc",
-        "val/product_smiles_decode_skipped_low_token_acc": "product_smiles_decode_skipped_low_token_acc",
-        "val/product_ts_guidance_used": "product_ts_guidance_used",
-    }
-    for out_key, metric_key in aggregate_map.items():
-        value = _weighted_source_metric(source_metrics, weights, metric_key)
-        if value is not None:
-            row[out_key] = value
-    example_total = sum(float(_metric_float(metrics, "examples") or 0.0) for metrics in source_metrics.values())
-    if example_total > 0.0:
-        row["val/examples"] = example_total
-    return row
 
 
 def _distributed_mean_value(value: torch.Tensor | float, *, distributed: bool, device: torch.device) -> float:
@@ -1882,9 +807,6 @@ def freeze_unused_ts_final_pair_to_atom(model: ZymProModel) -> None:
 def configure_freezing(model: ZymProModel, model_cfg: dict[str, Any], *, step: int = 0) -> None:
     freeze_shared = bool(model_cfg.get("freeze_shared_encoder", True))
     freeze_ts = bool(model_cfg.get("freeze_ts_branch", True))
-    unfreeze_copy = bool(model_cfg.get("unfreeze_encoder_after_warmup", False))
-    warmup = int(model_cfg.get("product_head_warmup_steps", 0) or 0)
-    warmup_mode = str(model_cfg.get("product_encoder_warmup_mode", "requires_grad")).lower()
     set_module_trainable(model.memory, not freeze_shared)
     set_module_trainable(model.ts, not freeze_ts)
     if bool(model_cfg.get("freeze_unused_ts_final_pair_to_atom", True)):
@@ -1892,7 +814,7 @@ def configure_freezing(model: ZymProModel, model_cfg: dict[str, Any], *, step: i
     set_module_trainable(model.reaction_center_head, False)
     set_module_trainable(model.quality_head, False)
     set_module_trainable(model.coord_residual_head, False)
-    reactant_unimol2_encoder = getattr(model, "reactant_unimol2_encoder", None)
+    reactant_unimol2_encoder = None
     if reactant_unimol2_encoder is not None:
         if bool(model_cfg.get("unfreeze_unimol2", True)):
             # Preserve the wrapper's body-level mask, e.g. last-N-layer fine-tuning.
@@ -1910,46 +832,37 @@ def configure_freezing(model: ZymProModel, model_cfg: dict[str, Any], *, step: i
         else:
             set_module_trainable(reactant_unimol2_encoder, False)
     delta_action = str(getattr(model, "product_bond_diffusion_target", "product_bonds")) == "delta_action"
+    set_module_trainable(None, delta_action)
+    set_module_trainable(None, True)
     set_module_trainable(
-        model.product_bond_head,
-        (not bool(model_cfg.get("freeze_product_bond_head", False))) and not delta_action,
-    )
-    set_module_trainable(getattr(model, "product_delta_head", None), delta_action)
-    set_module_trainable(getattr(model, "product_bond_state_emb", None), True)
-    set_module_trainable(
-        getattr(model, "product_delta_state_proj", None),
+        None,
         delta_action and str(getattr(model, "product_delta_state_mode", "discrete")) == "continuous",
     )
     set_module_trainable(getattr(model, "product_ts_distance_proj", None), True)
     set_module_trainable(getattr(model, "product_ts_hidden_proj", None), True)
     set_module_trainable(getattr(model, "product_ts_delta_proj", None), True)
-    set_module_trainable(getattr(model, "product_enzyme_adapter", None), True)
-    set_module_trainable(getattr(model, "product_atom_source_adapter", None), True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
     set_module_trainable(getattr(model, "product_smiles_token_encoder", None), True)
     set_module_trainable(getattr(model, "product_token_ts_distance_proj", None), True)
     set_module_trainable(getattr(model, "product_token_ts_delta_proj", None), True)
     set_module_trainable(getattr(model, "product_token_enzyme_pair_proj", None), True)
     set_module_trainable(getattr(model, "product_token_enzyme_ee_pair_proj", None), True)
-    set_module_trainable(getattr(model, "product_rc_head", None), True)
-    set_module_trainable(getattr(model, "product_charge_head", None), True)
-    set_module_trainable(getattr(model, "product_change_count_head", None), True)
-    set_module_trainable(getattr(model, "product_degree_change_head", None), True)
-    set_module_trainable(getattr(model, "product_quality_head", None), True)
-    set_module_trainable(getattr(model, "product_editset_decoder", None), True)
-    set_module_trainable(getattr(model, "product_ar_edit_decoder", None), True)
-    set_module_trainable(getattr(model, "product_component_selector", None), True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
     set_module_trainable(getattr(model, "product_smiles_decoder", None), True)
-    set_module_trainable(getattr(model, "product_set_edit_decoder", None), True)
-    product_ar_decoder = getattr(model, "product_ar_edit_decoder", None)
+    set_module_trainable(None, True)
+    product_ar_decoder = None
     if product_ar_decoder is not None and bool(model_cfg.get("freeze_product_ar_quality_head", False)):
         set_module_trainable(getattr(product_ar_decoder, "quality_head", None), False)
-    set_module_trainable(getattr(model, "product_geometry_head", None), True)
-    set_module_trainable(getattr(model, "product_bond_condition_proj", None), True)
-    if model.product_encoder is not None:
-        trainable = bool(unfreeze_copy and (warmup_mode == "lr" or step >= warmup))
-        set_module_trainable(model.product_encoder, trainable)
-        if bool(model_cfg.get("freeze_product_encoder_noise_head", True)):
-            set_module_trainable(getattr(model.product_encoder, "noise_head", None), False)
+    set_module_trainable(None, True)
+    set_module_trainable(None, True)
     train_prefixes_raw = model_cfg.get("train_product_parameter_prefixes", None)
     if train_prefixes_raw:
         if not isinstance(train_prefixes_raw, (list, tuple)):
@@ -1958,8 +871,6 @@ def configure_freezing(model: ZymProModel, model_cfg: dict[str, Any], *, step: i
         for name, param in model.named_parameters():
             if name.startswith("product_"):
                 param.requires_grad = any(name.startswith(prefix) for prefix in train_prefixes)
-        if model.product_encoder is not None and bool(model_cfg.get("freeze_product_encoder_noise_head", True)):
-            set_module_trainable(getattr(model.product_encoder, "noise_head", None), False)
     if product_ar_decoder is not None and bool(model_cfg.get("freeze_product_ar_quality_head", False)):
         set_module_trainable(getattr(product_ar_decoder, "quality_head", None), False)
     freeze_prefixes = _parse_prefix_list(model_cfg.get("freeze_parameter_prefixes", None))
@@ -1986,8 +897,6 @@ def load_ts_weights(model: ZymProModel, path: Path, rank: int) -> None:
             continue
         filtered[clean_name] = tensor
     missing, unexpected = model.load_state_dict(filtered, strict=False)
-    if model.product_encoder is not None:
-        model.sync_product_encoder_from_ts()
     rank0_print(
         rank,
         (
@@ -2071,7 +980,7 @@ def load_frozen_ts_weights(
     skipped_prefix = 0
     skipped_shape = 0
     loaded_by_prefix = {prefix: 0 for prefix in prefixes}
-    current_by_prefix = {
+    {
         prefix: sum(1 for name in current if name.startswith(prefix))
         for prefix in prefixes
     }
@@ -2092,8 +1001,6 @@ def load_frozen_ts_weights(
                 loaded_by_prefix[prefix] += 1
                 break
     missing, unexpected = model.load_state_dict(filtered, strict=False)
-    if model.product_encoder is not None and any(prefix == "ts." or prefix.startswith("ts.") for prefix in prefixes):
-        model.sync_product_encoder_from_ts()
     rank0_print(
         rank,
         (
@@ -2322,788 +1229,6 @@ def split_product_encoder_grad_clip_params(
     return other_params, product_encoder_params
 
 
-def add_product_bond_diffusion_metrics(
-    metrics: dict[str, torch.Tensor],
-    out: dict[str, torch.Tensor],
-    batch: dict[str, torch.Tensor],
-) -> dict[str, torch.Tensor]:
-    if "product_bond_state" in out and "P_bond_type_matrix" in batch:
-        state_raw = out["product_bond_state"].to(device=out["product_bond_logits"].device)
-        valid = make_offdiag_mask(batch["R_atom_mask"].to(device=state_raw.device))
-        if "bond_valid_mask" in batch:
-            valid = valid & batch["bond_valid_mask"].to(device=state_raw.device).bool()
-        denom = valid.sum().to(dtype=out["product_bond_logits"].dtype).clamp_min(1.0)
-        if "product_delta_target" in out:
-            target = out["product_delta_target"].to(device=state_raw.device).long()
-            if state_raw.ndim == 4:
-                keep = torch.zeros((*state_raw.shape[:-1], 1), device=state_raw.device, dtype=state_raw.dtype)
-                state = torch.cat([keep, state_raw], dim=-1).argmax(dim=-1).long()
-                metrics["product_delta_state_edit_mass"] = (
-                    state_raw.abs().sum(dim=-1) * valid.to(dtype=state_raw.dtype)
-                ).sum().to(dtype=out["product_bond_logits"].dtype) / denom
-            else:
-                state = state_raw.long()
-            metrics["product_delta_state_corruption_rate"] = (
-                ((state != target) & valid).sum().to(dtype=out["product_bond_logits"].dtype) / denom
-            )
-            metrics["product_delta_state_edit_rate"] = (
-                ((state > 0) & valid).sum().to(dtype=out["product_bond_logits"].dtype) / denom
-            )
-        else:
-            state = state_raw.long()
-            target = batch["P_bond_type_matrix"].to(device=state.device).long()
-            metrics["product_bond_corruption_rate"] = ((state != target) & valid).sum().to(dtype=out["product_bond_logits"].dtype) / denom
-    if "product_bond_keep_prob" in out:
-        metrics["product_bond_keep_prob"] = out["product_bond_keep_prob"].to(dtype=out["product_bond_logits"].dtype).mean()
-    if "product_ts_guidance_used" in out:
-        metrics["product_ts_guidance_used"] = out["product_ts_guidance_used"].to(dtype=out["product_bond_logits"].dtype)
-    return metrics
-
-
-def ensure_product_ar_batch_labels(
-    batch: dict[str, Any],
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-) -> dict[str, Any]:
-    return ensure_dense_product_ar_labels(batch, **_product_ar_label_kwargs(product_cfg, model_cfg))
-
-
-def _connected_components_from_adjacency(adj: torch.Tensor, valid: torch.Tensor) -> list[list[int]]:
-    valid_cpu = valid.detach().cpu().bool()
-    adj_cpu = adj.detach().cpu().bool()
-    active = [int(i) for i in torch.nonzero(valid_cpu, as_tuple=False).flatten().tolist()]
-    active_set = set(active)
-    seen: set[int] = set()
-    comps: list[list[int]] = []
-    for start in active:
-        if start in seen:
-            continue
-        stack = [start]
-        seen.add(start)
-        comp: list[int] = []
-        while stack:
-            cur = stack.pop()
-            comp.append(cur)
-            nbrs = torch.nonzero(adj_cpu[cur], as_tuple=False).flatten().tolist()
-            for raw in nbrs:
-                nxt = int(raw)
-                if nxt in active_set and nxt not in seen:
-                    seen.add(nxt)
-                    stack.append(nxt)
-        comps.append(sorted(comp))
-    return comps
-
-
-def _component_tensors_from_graph(
-    *,
-    adjacency: torch.Tensor,
-    atom_valid: torch.Tensor,
-    product_present: torch.Tensor | None,
-    formed_atom_mask: torch.Tensor,
-) -> dict[str, Any]:
-    comps = _connected_components_from_adjacency(adjacency, atom_valid)
-    if not comps:
-        comps = [[int(i)] for i in torch.nonzero(atom_valid.detach().cpu().bool(), as_tuple=False).flatten().tolist()]
-    n = int(atom_valid.shape[0])
-    comp_count = max(1, len(comps))
-    masks = torch.zeros((comp_count, n), dtype=torch.bool, device=atom_valid.device)
-    features = torch.zeros((comp_count, 2), dtype=torch.float32, device=atom_valid.device)
-    valid = torch.zeros((comp_count,), dtype=torch.bool, device=atom_valid.device)
-    product_counts = torch.zeros((comp_count,), dtype=torch.long, device=atom_valid.device)
-    active_count = int(atom_valid.detach().bool().sum().item())
-    denom = float(max(active_count, 1))
-    for cidx, comp in enumerate(comps):
-        idx = torch.as_tensor(comp, device=atom_valid.device, dtype=torch.long)
-        masks[cidx, idx] = True
-        valid[cidx] = True
-        features[cidx, 0] = float(len(comp)) / denom
-        features[cidx, 1] = 1.0 if bool((formed_atom_mask[idx]).any().item()) else 0.0
-        if product_present is not None:
-            product_counts[cidx] = int(product_present[idx].to(dtype=torch.long).sum().item())
-    sizes = masks.to(dtype=torch.long).sum(dim=-1)
-    largest_idx = int(sizes.argmax().item()) if int(sizes.numel()) else 0
-    if product_present is not None and bool((product_counts > 0).any().item()):
-        target_idx = int(product_counts.argmax().item())
-        gold_component_count = int((product_counts > 0).sum().item())
-        has_target = True
-    else:
-        target_idx = largest_idx
-        gold_component_count = 0
-        has_target = False
-    return {
-        "masks": masks,
-        "features": features,
-        "valid": valid,
-        "target_idx": target_idx,
-        "largest_idx": largest_idx,
-        "target_is_largest": target_idx == largest_idx,
-        "gold_component_count": gold_component_count,
-        "has_target": has_target,
-        "components": comps,
-    }
-
-
-def add_product_component_batch_labels(
-    batch: dict[str, Any],
-    product_cfg: dict[str, Any],
-) -> dict[str, Any]:
-    if not bool(product_cfg.get("component_selection", product_cfg.get("use_product_component_selector", False))):
-        return batch
-    required = ("R_atom_mask", "R_bond_type_matrix", "product_ar_action_type", "product_ar_atom_i", "product_ar_atom_j", "product_ar_value", "product_ar_valid_mask")
-    if not all(key in batch for key in required):
-        return batch
-    atom_mask = batch["R_atom_mask"].bool()
-    reactant_bond = batch["R_bond_type_matrix"].long()
-    product_present_raw = batch.get("product_atom_present_mask")
-    product_present = product_present_raw.bool() & atom_mask if torch.is_tensor(product_present_raw) else None
-    action = batch["product_ar_action_type"].long()
-    atom_i = batch["product_ar_atom_i"].long()
-    atom_j = batch["product_ar_atom_j"].long()
-    value = batch["product_ar_value"].long()
-    valid_steps = batch["product_ar_valid_mask"].bool()
-    bsz, n = atom_mask.shape
-    max_components = n
-    comp_mask = torch.zeros((bsz, max_components, n), dtype=torch.bool, device=atom_mask.device)
-    comp_features = torch.zeros((bsz, max_components, 2), dtype=torch.float32, device=atom_mask.device)
-    comp_valid = torch.zeros((bsz, max_components), dtype=torch.bool, device=atom_mask.device)
-    comp_target = torch.zeros((bsz,), dtype=torch.long, device=atom_mask.device)
-    comp_largest = torch.zeros((bsz,), dtype=torch.long, device=atom_mask.device)
-    comp_target_is_largest = torch.zeros((bsz,), dtype=torch.bool, device=atom_mask.device)
-    comp_has_target = torch.zeros((bsz,), dtype=torch.bool, device=atom_mask.device)
-    comp_gold_count = torch.zeros((bsz,), dtype=torch.float32, device=atom_mask.device)
-    for bidx in range(bsz):
-        adj = (reactant_bond[bidx] > 0) & atom_mask[bidx].view(-1, 1) & atom_mask[bidx].view(1, -1)
-        adj = adj.clone()
-        formed_atoms = torch.zeros((n,), dtype=torch.bool, device=atom_mask.device)
-        step_ids = torch.nonzero(valid_steps[bidx] & (action[bidx] == AR_ACTION_BOND), as_tuple=False).flatten()
-        for raw_sidx in step_ids.tolist():
-            ai = int(atom_i[bidx, raw_sidx].clamp(0, max(0, n - 1)).item())
-            aj = int(atom_j[bidx, raw_sidx].clamp(0, max(0, n - 1)).item())
-            if ai == aj or not (bool(atom_mask[bidx, ai]) and bool(atom_mask[bidx, aj])):
-                continue
-            old_val = int(reactant_bond[bidx, ai, aj].clamp(0, 4).item())
-            new_val = int(value[bidx, raw_sidx].clamp(0, 4).item())
-            adj[ai, aj] = new_val > 0
-            adj[aj, ai] = new_val > 0
-            if old_val == 0 and new_val > 0:
-                formed_atoms[ai] = True
-                formed_atoms[aj] = True
-        row = _component_tensors_from_graph(
-            adjacency=adj,
-            atom_valid=atom_mask[bidx],
-            product_present=product_present[bidx] if product_present is not None else None,
-            formed_atom_mask=formed_atoms,
-        )
-        c = min(max_components, int(row["valid"].shape[0]))
-        comp_mask[bidx, :c] = row["masks"][:c]
-        comp_features[bidx, :c] = row["features"][:c]
-        comp_valid[bidx, :c] = row["valid"][:c]
-        comp_target[bidx] = min(int(row["target_idx"]), c - 1)
-        comp_largest[bidx] = min(int(row["largest_idx"]), c - 1)
-        comp_target_is_largest[bidx] = bool(row["target_is_largest"])
-        comp_has_target[bidx] = bool(row["has_target"])
-        comp_gold_count[bidx] = float(row["gold_component_count"])
-    batch["product_component_atom_mask"] = comp_mask
-    batch["product_component_features"] = comp_features
-    batch["product_component_valid_mask"] = comp_valid
-    batch["product_component_target"] = comp_target
-    batch["product_component_largest_idx"] = comp_largest
-    batch["product_component_target_is_largest"] = comp_target_is_largest
-    batch["product_component_has_target"] = comp_has_target
-    batch["product_component_gold_components"] = comp_gold_count
-    return batch
-
-
-def _product_ar_label_kwargs(product_cfg: dict[str, Any], model_cfg: dict[str, Any]) -> dict[str, Any]:
-    max_steps = int(
-        product_cfg.get(
-            "product_ar_max_steps",
-            model_cfg.get("product_ar_max_steps", product_cfg.get("ar_max_steps", 64)),
-        )
-        or 64
-    )
-    return {
-        "max_steps": max_steps,
-        "charge_min": int(model_cfg.get("product_charge_min", -4)),
-        "charge_max": int(model_cfg.get("product_charge_max", 4)),
-        "include_atom_edits": bool(product_cfg.get("include_atom_edits", True)),
-        "label_source": str(product_cfg.get("label_source", product_cfg.get("product_ar_label_source", "dense"))),
-        "include_chiral_edits": bool(product_cfg.get("include_chiral_edits", True)),
-        "include_stereo_edits": bool(product_cfg.get("include_stereo_edits", True)),
-        "include_explicit_h_edits": bool(product_cfg.get("include_explicit_h_edits", True)),
-        "explicit_h_max": int(
-            product_cfg.get(
-                "explicit_h_max",
-                int(model_cfg.get("product_ar_num_explicit_h_classes", 8)) - 1,
-            )
-        ),
-        "require_mapped": bool(product_cfg.get("require_mapped_ar_labels", False)),
-        "strict_max_steps": bool(product_cfg.get("strict_max_steps", True)),
-        "flat_pair_tokens": bool(
-            product_cfg.get("flat_pair_tokens", product_cfg.get("product_ar_pair_token", model_cfg.get("product_ar_pair_token", False)))
-        ),
-        "canonical_order": bool(product_cfg.get("canonical_order", product_cfg.get("product_ar_canonical_order", False))),
-        "edit_order_mode": str(product_cfg.get("product_ar_edit_order_mode", "atommap_first") or "atommap_first"),
-        "bond_atom_order_mode": str(product_cfg.get("bond_atom_order_mode", "none") or "none"),
-        "value_as_head": bool(product_cfg.get("product_ar_value_as_head", model_cfg.get("product_ar_value_as_head", False))),
-    }
-
-
-def _product_ar_scheduled_sampling_prob(
-    product_cfg: dict[str, Any],
-    train_cfg: dict[str, Any],
-    step: int,
-) -> float:
-    spec = product_cfg.get("product_ar_scheduled_sampling", product_cfg.get("scheduled_sampling"))
-    if spec is None:
-        spec = train_cfg.get("product_ar_scheduled_sampling")
-    if isinstance(spec, bool):
-        if not spec:
-            return 0.0
-        spec = {}
-    if spec is None:
-        spec = {}
-    if not isinstance(spec, dict):
-        return float(spec)
-    if spec.get("enabled") is False:
-        return 0.0
-    max_prob = float(
-        spec.get(
-            "max_prob",
-            spec.get(
-                "prob",
-                product_cfg.get(
-                    "product_ar_scheduled_sampling_max_prob",
-                    train_cfg.get("product_ar_scheduled_sampling_max_prob", 0.0),
-                ),
-            ),
-        )
-        or 0.0
-    )
-    if max_prob <= 0.0:
-        return 0.0
-    start = int(spec.get("start_step", product_cfg.get("product_ar_scheduled_sampling_start_step", 0)) or 0)
-    if "end_step" in spec or "product_ar_scheduled_sampling_end_step" in product_cfg:
-        end = int(spec.get("end_step", product_cfg.get("product_ar_scheduled_sampling_end_step", start)) or start)
-    else:
-        ramp = int(
-            spec.get(
-                "ramp_steps",
-                product_cfg.get(
-                    "product_ar_scheduled_sampling_ramp_steps",
-                    train_cfg.get("product_ar_scheduled_sampling_ramp_steps", 0),
-                ),
-            )
-            or 0
-        )
-        end = start + max(0, ramp)
-    if int(step) < start:
-        return 0.0
-    if end <= start:
-        return max(0.0, min(1.0, max_prob))
-    frac = min(1.0, max(0.0, float(int(step) - start) / float(end - start)))
-    return max(0.0, min(1.0, max_prob * frac))
-
-
-class ProductARLabelCollate:
-    def __init__(self, product_cfg: dict[str, Any], model_cfg: dict[str, Any]) -> None:
-        self.label_kwargs = _product_ar_label_kwargs(product_cfg, model_cfg)
-        self.cache = ProductARLabelCache.from_config(product_cfg, self.label_kwargs)
-
-    def __call__(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
-        batch = q15_stage1_collate(samples)
-        if self.cache is not None:
-            cached = self._cached_label_rows(samples)
-            if cached is not None:
-                _stack_product_ar_label_rows(batch, cached)
-                return ensure_dense_product_ar_labels(batch, **self.label_kwargs)
-        return ensure_dense_product_ar_labels(batch, **self.label_kwargs)
-
-    def _cached_label_rows(self, samples: list[dict[str, Any]]) -> list[dict[str, torch.Tensor]] | None:
-        assert self.cache is not None
-        rxns: list[str] = []
-        for sample in samples:
-            rxn = str(sample.get("mapped_reaction_smiles", "") or "").strip()
-            if not rxn:
-                return None
-            rxns.append(rxn)
-        batch_cached = self.cache.get_many(rxns)
-        rows: list[dict[str, torch.Tensor]] = []
-        for sample, rxn in zip(samples, rxns, strict=True):
-            row = batch_cached.get(rxn)
-            if row is None:
-                single = q15_stage1_collate([sample])
-                labelled = ensure_dense_product_ar_labels(single, **self.label_kwargs)
-                row = _extract_product_ar_label_row(labelled, 0)
-                self.cache.put(rxn, row)
-            rows.append(row)
-        return rows
-
-
-PRODUCT_AR_COMPOSITE_LABEL_KEYS = (
-    "product_ar_action_type",
-    "product_ar_atom_i",
-    "product_ar_atom_j",
-    "product_ar_value",
-    "product_ar_valid_mask",
-    "product_ar_edit_count",
-    "product_ar_has_supervision",
-    "product_ar_mapped_label_available",
-    "product_ar_mapped_label_success",
-)
-
-
-def _ar_label_cache_metadata(label_kwargs: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "version": 1,
-        "format": "product_ar_composite_labels",
-        "label_kwargs": {
-            key: label_kwargs[key]
-            for key in sorted(label_kwargs)
-            if key
-            not in {
-                # Flat labels are intentionally rebuilt per batch because pair
-                # token ids depend on the padded atom dimension of that batch.
-                "flat_pair_tokens",
-            }
-        },
-    }
-
-
-def _normalise_ar_cache_mode(value: Any) -> str:
-    if value is None:
-        mode = "readwrite"
-    elif isinstance(value, str) and not value.strip():
-        mode = "readwrite"
-    else:
-        mode = str(value).strip().lower().replace("_", "-")
-    if mode in {"off", "false", "none", "disabled", "disable"}:
-        return "off"
-    if mode in {"read", "readonly", "read-only", "ro"}:
-        return "readonly"
-    if mode in {"write", "readwrite", "read-write", "rw", "true", "enabled", "enable"}:
-        return "readwrite"
-    raise ValueError(f"unsupported Product AR label cache mode: {value}")
-
-
-class ProductARLabelCache:
-    """SQLite-backed cache for expensive mapped-SMILES Product AR labels.
-
-    The cache stores only composite edit labels.  Flattened labels are rebuilt
-    after collation because flat pair ids are encoded with the current batch's
-    padded atom count.
-    """
-
-    def __init__(self, path: Path, *, label_kwargs: dict[str, Any], mode: str = "readwrite") -> None:
-        self.path = Path(path)
-        self.mode = _normalise_ar_cache_mode(mode)
-        self.metadata = _ar_label_cache_metadata(label_kwargs)
-        meta_text = json.dumps(self.metadata, sort_keys=True, separators=(",", ":"))
-        self.meta_hash = hashlib.sha256(meta_text.encode("utf-8")).hexdigest()
-        self._conn: sqlite3.Connection | None = None
-
-    @classmethod
-    def from_config(
-        cls,
-        product_cfg: dict[str, Any],
-        label_kwargs: dict[str, Any],
-    ) -> "ProductARLabelCache | None":
-        raw_path = (
-            product_cfg.get("ar_label_cache_path")
-            or product_cfg.get("product_ar_label_cache_path")
-            or product_cfg.get("ar_label_cache")
-        )
-        mode = _normalise_ar_cache_mode(
-            product_cfg.get("ar_label_cache_mode", product_cfg.get("product_ar_label_cache_mode", "readwrite"))
-        )
-        if mode == "off" or not raw_path:
-            return None
-        if str(label_kwargs.get("label_source", "")).lower() not in {"mapped", "mapped_smiles", "b0", "gold_edits"}:
-            return None
-        return cls(Path(str(raw_path)), label_kwargs=label_kwargs, mode=mode)
-
-    def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_conn"] = None
-        return state
-
-    def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
-
-    def _connect(self) -> sqlite3.Connection | None:
-        if self._conn is not None:
-            return self._conn
-        if self.mode == "readonly" and not self.path.exists():
-            return None
-        if self.mode == "readwrite":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.path), timeout=60.0, isolation_level=None)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=60000")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS labels ("
-                "cache_key TEXT PRIMARY KEY, "
-                "meta_hash TEXT NOT NULL, "
-                "rxn_hash TEXT NOT NULL, "
-                "payload BLOB NOT NULL"
-                ")"
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_labels_meta ON labels(meta_hash)")
-        else:
-            uri = f"file:{self.path.as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, timeout=60.0, isolation_level=None, uri=True)
-            conn.execute("PRAGMA busy_timeout=60000")
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA mmap_size=34359738368")
-        self._conn = conn
-        return conn
-
-    def key_for_reaction(self, mapped_reaction_smiles: str) -> tuple[str, str]:
-        rxn_hash = hashlib.sha256(str(mapped_reaction_smiles).encode("utf-8")).hexdigest()
-        cache_key = hashlib.sha256(f"{self.meta_hash}:{rxn_hash}".encode("utf-8")).hexdigest()
-        return cache_key, rxn_hash
-
-    def get(self, mapped_reaction_smiles: str) -> dict[str, torch.Tensor] | None:
-        conn = self._connect()
-        if conn is None:
-            return None
-        cache_key, _rxn_hash = self.key_for_reaction(mapped_reaction_smiles)
-        row = conn.execute(
-            "SELECT payload FROM labels WHERE cache_key=? AND meta_hash=?",
-            (cache_key, self.meta_hash),
-        ).fetchone()
-        if row is None:
-            return None
-        return _unpack_product_ar_label_row(row[0])
-
-    def get_many(self, mapped_reaction_smiles: list[str]) -> dict[str, dict[str, torch.Tensor]]:
-        conn = self._connect()
-        if conn is None or not mapped_reaction_smiles:
-            return {}
-        key_to_rxns: dict[str, list[str]] = {}
-        for rxn in mapped_reaction_smiles:
-            cache_key, _rxn_hash = self.key_for_reaction(rxn)
-            key_to_rxns.setdefault(cache_key, []).append(rxn)
-        found: dict[str, dict[str, torch.Tensor]] = {}
-        keys = list(key_to_rxns)
-        chunk_size = 500
-        for start in range(0, len(keys), chunk_size):
-            chunk = keys[start : start + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT cache_key, payload FROM labels WHERE meta_hash=? AND cache_key IN ({placeholders})",
-                (self.meta_hash, *chunk),
-            ).fetchall()
-            for cache_key, payload in rows:
-                labels = _unpack_product_ar_label_row(payload)
-                for rxn in key_to_rxns.get(str(cache_key), []):
-                    found[rxn] = labels
-        return found
-
-    def put(self, mapped_reaction_smiles: str, labels: dict[str, torch.Tensor]) -> None:
-        if self.mode != "readwrite":
-            return
-        conn = self._connect()
-        if conn is None:
-            return
-        cache_key, rxn_hash = self.key_for_reaction(mapped_reaction_smiles)
-        payload = _pack_product_ar_label_row(labels)
-        conn.execute(
-            "INSERT OR REPLACE INTO labels(cache_key, meta_hash, rxn_hash, payload) VALUES (?, ?, ?, ?)",
-            (cache_key, self.meta_hash, rxn_hash, sqlite3.Binary(payload)),
-        )
-
-    def put_many(self, rows: list[tuple[str, dict[str, torch.Tensor]]]) -> None:
-        if self.mode != "readwrite" or not rows:
-            return
-        conn = self._connect()
-        if conn is None:
-            return
-        payload_rows = []
-        for mapped_reaction_smiles, labels in rows:
-            cache_key, rxn_hash = self.key_for_reaction(mapped_reaction_smiles)
-            payload_rows.append((cache_key, self.meta_hash, rxn_hash, sqlite3.Binary(_pack_product_ar_label_row(labels))))
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.executemany(
-                "INSERT OR REPLACE INTO labels(cache_key, meta_hash, rxn_hash, payload) VALUES (?, ?, ?, ?)",
-                payload_rows,
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
-    def put_payload_many(self, rows: list[tuple[str, str, bytes]]) -> None:
-        if self.mode != "readwrite" or not rows:
-            return
-        conn = self._connect()
-        if conn is None:
-            return
-        payload_rows = [
-            (str(cache_key), self.meta_hash, str(rxn_hash), sqlite3.Binary(payload))
-            for cache_key, rxn_hash, payload in rows
-        ]
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.executemany(
-                "INSERT OR REPLACE INTO labels(cache_key, meta_hash, rxn_hash, payload) VALUES (?, ?, ?, ?)",
-                payload_rows,
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
-    def existing_keys_for_reactions(self, mapped_reaction_smiles: list[str]) -> set[str]:
-        conn = self._connect()
-        if conn is None or not mapped_reaction_smiles:
-            return set()
-        keys = [self.key_for_reaction(rxn)[0] for rxn in mapped_reaction_smiles]
-        found: set[str] = set()
-        chunk_size = 500
-        for start in range(0, len(keys), chunk_size):
-            chunk = keys[start : start + chunk_size]
-            placeholders = ",".join("?" for _ in chunk)
-            query = f"SELECT cache_key FROM labels WHERE meta_hash=? AND cache_key IN ({placeholders})"
-            for (cache_key,) in conn.execute(query, (self.meta_hash, *chunk)):
-                found.add(str(cache_key))
-        return found
-
-
-def _extract_product_ar_label_row(batch: dict[str, Any], row_idx: int) -> dict[str, torch.Tensor]:
-    row: dict[str, torch.Tensor] = {}
-    for key in PRODUCT_AR_COMPOSITE_LABEL_KEYS:
-        if key not in batch:
-            continue
-        value = batch[key]
-        if not torch.is_tensor(value):
-            continue
-        row[key] = value[int(row_idx)].detach().cpu().clone()
-    return row
-
-
-def _pack_product_ar_label_row(labels: dict[str, torch.Tensor]) -> bytes:
-    payload: dict[str, np.ndarray] = {}
-    for key in PRODUCT_AR_COMPOSITE_LABEL_KEYS:
-        value = labels.get(key)
-        if value is None:
-            continue
-        payload[key] = value.detach().cpu().numpy()
-    buffer = io.BytesIO()
-    np.savez(buffer, **payload)
-    return buffer.getvalue()
-
-
-def _unpack_product_ar_label_row(payload: bytes) -> dict[str, torch.Tensor]:
-    row: dict[str, torch.Tensor] = {}
-    with np.load(io.BytesIO(payload), allow_pickle=False) as data:
-        for key in data.files:
-            row[key] = torch.from_numpy(np.asarray(data[key])).clone()
-    return row
-
-
-def _stack_product_ar_label_rows(batch: dict[str, Any], rows: list[dict[str, torch.Tensor]]) -> None:
-    if not rows:
-        return
-    for key in PRODUCT_AR_COMPOSITE_LABEL_KEYS:
-        values = [row[key] for row in rows if key in row]
-        if len(values) != len(rows):
-            continue
-        batch[key] = torch.stack(values, dim=0)
-
-
-def _mapped_reaction_from_record(record: dict[str, Any]) -> str:
-    for key in ("mapped_reaction_smiles", "mapped_rxn", "mapped", "reaction_smiles_mapped"):
-        value = record.get(key)
-        if value is not None:
-            text = str(value).strip()
-            if text:
-                return text
-    reactants = str(record.get("reactant_mapped_smiles") or record.get("reactants_mapped") or "").strip()
-    products = str(record.get("product_mapped_smiles") or record.get("products_mapped") or "").strip()
-    if reactants and products:
-        return f"{reactants}>>{products}"
-    return ""
-
-
-def _mapped_reactions_from_dataset(dataset: Dataset) -> list[str] | None:
-    if isinstance(dataset, Subset):
-        base = dataset.dataset
-        records = getattr(base, "records", None)
-        if records is not None:
-            return [_mapped_reaction_from_record(records[int(idx)]) for idx in dataset.indices]
-        return None
-    records = getattr(dataset, "records", None)
-    if records is not None:
-        return [_mapped_reaction_from_record(record) for record in records]
-    return None
-
-
-def _failure_product_ar_label_row(max_steps: int, *, mapped_available: bool) -> dict[str, torch.Tensor]:
-    steps = int(max_steps)
-    return {
-        "product_ar_action_type": torch.full((steps,), AR_ACTION_STOP, dtype=torch.long),
-        "product_ar_atom_i": torch.zeros((steps,), dtype=torch.long),
-        "product_ar_atom_j": torch.zeros((steps,), dtype=torch.long),
-        "product_ar_value": torch.zeros((steps,), dtype=torch.long),
-        "product_ar_valid_mask": torch.zeros((steps,), dtype=torch.bool),
-        "product_ar_edit_count": torch.tensor(0, dtype=torch.long),
-        "product_ar_has_supervision": torch.tensor(False, dtype=torch.bool),
-        "product_ar_mapped_label_available": torch.tensor(bool(mapped_available), dtype=torch.bool),
-        "product_ar_mapped_label_success": torch.tensor(False, dtype=torch.bool),
-    }
-
-
-def _product_ar_label_row_from_mapped_reaction(
-    mapped_reaction_smiles: str,
-    label_kwargs: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    max_steps = int(label_kwargs["max_steps"])
-    rxn = str(mapped_reaction_smiles or "").strip()
-    if not rxn:
-        if bool(label_kwargs.get("require_mapped", False)):
-            raise RuntimeError("missing mapped_reaction_smiles for Product AR label cache row")
-        return _failure_product_ar_label_row(max_steps, mapped_available=False)
-    try:
-        edits, map_to_axis = gold_edits_from_mapped_reaction(
-            rxn,
-            charge_min=int(label_kwargs.get("charge_min", -4)),
-            charge_max=int(label_kwargs.get("charge_max", 4)),
-            include_atom_edits=bool(label_kwargs.get("include_atom_edits", True)),
-            include_chiral_edits=bool(label_kwargs.get("include_chiral_edits", True)),
-            include_stereo_edits=bool(label_kwargs.get("include_stereo_edits", True)),
-            include_explicit_h_edits=bool(label_kwargs.get("include_explicit_h_edits", True)),
-            explicit_h_max=int(label_kwargs.get("explicit_h_max", 7)),
-            include_stop=True,
-            canonical_order=bool(label_kwargs.get("canonical_order", False)),
-        )
-        tensors = edits_to_ar_tensors(
-            edits,
-            map_to_axis,
-            max_steps=max_steps,
-            device=torch.device("cpu"),
-            strict_max_steps=bool(label_kwargs.get("strict_max_steps", True)),
-            bond_atom_order_mode=str(label_kwargs.get("bond_atom_order_mode", "none") or "none"),
-            bond_atom_order_salt=rxn,
-        )
-    except Exception:
-        if bool(label_kwargs.get("require_mapped", False)):
-            raise
-        return _failure_product_ar_label_row(max_steps, mapped_available=True)
-    tensors["product_ar_edit_count"] = torch.tensor(int(tensors["product_ar_valid_mask"].sum().item()), dtype=torch.long)
-    tensors["product_ar_has_supervision"] = torch.tensor(True, dtype=torch.bool)
-    tensors["product_ar_mapped_label_available"] = torch.tensor(True, dtype=torch.bool)
-    tensors["product_ar_mapped_label_success"] = torch.tensor(True, dtype=torch.bool)
-    return tensors
-
-
-def _build_product_ar_cache_chunk(args: tuple[list[str], dict[str, Any]]) -> list[tuple[str, dict[str, torch.Tensor]]]:
-    rxns, label_kwargs = args
-    rows: list[tuple[str, dict[str, torch.Tensor]]] = []
-    for rxn in rxns:
-        rows.append((rxn, _product_ar_label_row_from_mapped_reaction(rxn, label_kwargs)))
-    return rows
-
-
-def _build_product_ar_cache_payload_chunk(args: tuple[list[str], dict[str, Any], str]) -> list[tuple[str, str, bytes]]:
-    rxns, label_kwargs, meta_hash = args
-    rows: list[tuple[str, str, bytes]] = []
-    for rxn in rxns:
-        labels = _product_ar_label_row_from_mapped_reaction(rxn, label_kwargs)
-        rxn_hash = hashlib.sha256(str(rxn).encode("utf-8")).hexdigest()
-        cache_key = hashlib.sha256(f"{meta_hash}:{rxn_hash}".encode("utf-8")).hexdigest()
-        rows.append((cache_key, rxn_hash, _pack_product_ar_label_row(labels)))
-    return rows
-
-
-def _precompute_product_ar_label_cache(
-    datasets: list[tuple[str, Dataset]],
-    collate: ProductARLabelCollate,
-    *,
-    batch_size: int,
-    num_workers: int,
-    pin_memory: bool,
-    persistent_workers: bool,
-    prefetch_factor: int,
-    worker_init_fn: Any,
-    rank: int,
-) -> None:
-    if collate.cache is None:
-        raise RuntimeError("Product AR label cache precompute requested but product.ar_label_cache_path is not configured")
-    total = 0
-    started = time.time()
-    rank0_print(rank, f"precomputing Product AR label cache: path={collate.cache.path} datasets={len(datasets)}")
-    for name, dataset in datasets:
-        if len(dataset) <= 0:
-            continue
-        rxns = _mapped_reactions_from_dataset(dataset)
-        count = 0
-        if rxns is not None:
-            missing = sum(1 for rxn in rxns if not str(rxn or "").strip())
-            if missing and bool(collate.label_kwargs.get("require_mapped", False)):
-                raise RuntimeError(f"Product AR label cache precompute dataset={name} has {missing} rows without mapped reaction")
-            rxns = [str(rxn).strip() for rxn in rxns if str(rxn or "").strip()]
-            seen: set[str] = set()
-            unique_rxns: list[str] = []
-            for rxn in rxns:
-                if rxn in seen:
-                    continue
-                seen.add(rxn)
-                unique_rxns.append(rxn)
-            existing_keys = collate.cache.existing_keys_for_reactions(unique_rxns)
-            pending = [rxn for rxn in unique_rxns if collate.cache.key_for_reaction(rxn)[0] not in existing_keys]
-            rank0_print(
-                rank,
-                "precomputing Product AR label cache dataset="
-                f"{name} rows={len(rxns)} unique={len(unique_rxns)} cached={len(unique_rxns) - len(pending)} pending={len(pending)}",
-            )
-            chunks = [pending[start : start + max(1, int(batch_size))] for start in range(0, len(pending), max(1, int(batch_size)))]
-            if int(num_workers) > 0 and len(chunks) > 1:
-                with ProcessPoolExecutor(max_workers=max(1, int(num_workers))) as pool:
-                    futures = [
-                        pool.submit(_build_product_ar_cache_payload_chunk, (chunk, collate.label_kwargs, collate.cache.meta_hash))
-                        for chunk in chunks
-                    ]
-                    for future in as_completed(futures):
-                        rows = future.result()
-                        collate.cache.put_payload_many(rows)
-                        count += len(rows)
-                        if count and (count % max(1, int(batch_size)) == 0):
-                            rank0_print(rank, f"Product AR label cache dataset={name} wrote={count}/{len(pending)}")
-            else:
-                for chunk in chunks:
-                    rows = _build_product_ar_cache_chunk((chunk, collate.label_kwargs))
-                    collate.cache.put_many(rows)
-                    count += len(rows)
-                    if count and (count % max(1, int(batch_size)) == 0):
-                        rank0_print(rank, f"Product AR label cache dataset={name} wrote={count}/{len(pending)}")
-            count = len(rxns)
-        else:
-            loader = DataLoader(
-                dataset,
-                batch_size=max(1, int(batch_size)),
-                shuffle=False,
-                num_workers=max(0, int(num_workers)),
-                pin_memory=bool(pin_memory),
-                persistent_workers=bool(persistent_workers) and int(num_workers) > 0,
-                prefetch_factor=int(prefetch_factor) if int(num_workers) > 0 else None,
-                collate_fn=collate,
-                worker_init_fn=worker_init_fn,
-                drop_last=False,
-            )
-            for batch in loader:
-                count += int(batch["R_atom_mask"].shape[0])
-        total += count
-        rank0_print(rank, f"precomputed Product AR label cache dataset={name} rows={count}")
-    elapsed = max(1.0e-6, time.time() - started)
-    rank0_print(rank, f"Product AR label cache precompute done: rows={total} elapsed_sec={elapsed:.1f} rows_per_sec={total / elapsed:.2f}")
-
-
 def _product_smiles_max_len(product_cfg: dict[str, Any], model_cfg: dict[str, Any]) -> int:
     return int(product_cfg.get("smiles_max_len", model_cfg.get("product_smiles_max_len", 512)) or 512)
 
@@ -3190,31 +1315,7 @@ def _product_smiles_memory_mode(product_cfg: dict[str, Any], model_cfg: dict[str
 
 
 def _product_smiles_target_mode(product_cfg: dict[str, Any], model_cfg: dict[str, Any] | None = None) -> str:
-    model_cfg = model_cfg or {}
-    mode = str(
-        product_cfg.get(
-            "product_smiles_target_mode",
-            product_cfg.get("smiles_target_mode", model_cfg.get("product_smiles_target_mode", "full_product")),
-        )
-        or "full_product"
-    ).lower()
-    aliases = {
-        "mapped": "mapped_only",
-        "mapped_only": "mapped_only",
-        "mapped_atoms": "mapped_only",
-        "mapped_atoms_only": "mapped_only",
-        "current": "full_product",
-        "full": "full_product",
-        "full_product": "full_product",
-        "all_product": "full_product",
-        "all_product_atoms": "full_product",
-        "mt": "full_product",
-        "molecular_transformer": "full_product",
-        "opennmt": "full_product",
-    }
-    if mode not in aliases:
-        raise ValueError(f"unsupported Product SMILES target mode: {mode!r}")
-    return aliases[mode]
+    return "full_product"
 
 
 def _product_smiles_source_format(product_cfg: dict[str, Any], model_cfg: dict[str, Any] | None = None) -> str:
@@ -3246,12 +1347,7 @@ def _product_smiles_source_format(product_cfg: dict[str, Any], model_cfg: dict[s
 
 
 def _canonical_product_smiles_target(products_mapped: str, *, target_mode: str, isomeric: bool = True) -> str:
-    mode = str(target_mode or "full_product").lower()
-    if mode == "mapped_only":
-        return canonical_product_smiles_from_mapped(products_mapped, isomeric=isomeric)
-    if mode == "full_product":
-        return canonical_full_product_smiles_from_mapped(products_mapped, isomeric=isomeric)
-    raise ValueError(f"unsupported Product SMILES target mode: {target_mode!r}")
+    return canonical_product_smiles(products_mapped, isomeric=isomeric)
 
 
 def _product_smiles_targets_from_batch(
@@ -4437,43 +2533,6 @@ def _build_product_smiles_candidate_scorer_batch(
     )
 
 
-def ensure_product_smiles_candidate_scorer_batch(
-    batch: dict[str, Any],
-    loss_cfg: dict[str, Any],
-) -> dict[str, Any]:
-    candidate_loss_enabled = (
-        float(loss_cfg.get("lambda_product_smiles_candidate_scorer_bce", 0.0) or 0.0) > 0.0
-        or float(loss_cfg.get("lambda_product_smiles_candidate_scorer_list_ce", 0.0) or 0.0) > 0.0
-    )
-    if not candidate_loss_enabled:
-        return batch
-    if "product_smiles_candidate_token_id" in batch and "product_smiles_candidate_label" in batch:
-        return batch
-    token_ids = batch.get("product_smiles_token_id")
-    if not isinstance(token_ids, torch.Tensor):
-        return batch
-    tokenizer = normalize_smiles_tokenizer(loss_cfg.get("product_smiles_tokenizer", loss_cfg.get("smiles_tokenizer")))
-    built = _build_product_smiles_candidate_scorer_batch(
-        batch,
-        loss_cfg,
-        device=token_ids.device,
-        max_len=int(token_ids.shape[1]),
-        tokenizer=tokenizer,
-    )
-    if built is None:
-        return batch
-    candidate_ids, candidate_valid, labels, slot_mask = built
-    out = dict(batch)
-    out["product_smiles_candidate_token_id"] = candidate_ids
-    out["product_smiles_candidate_valid_mask"] = candidate_valid
-    out["product_smiles_candidate_label"] = labels
-    out["product_smiles_candidate_slot_mask"] = slot_mask
-    out["product_smiles_candidate_scorer_detach_hidden"] = bool(
-        loss_cfg.get("product_smiles_candidate_scorer_detach_hidden", False)
-    )
-    return out
-
-
 def compute_product_smiles_candidate_scorer_loss(
     out: dict[str, Any],
     batch: dict[str, Any],
@@ -5024,306 +3083,6 @@ def compute_product_smiles_loss(
     return metrics
 
 
-def _product_set_masked_log_probs(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    return F.log_softmax(logits.float().masked_fill(~mask, -1.0e9), dim=-1)
-
-
-def compute_product_set_edit_loss(
-    out: dict[str, torch.Tensor],
-    batch: dict[str, Any],
-    loss_cfg: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    from scipy.optimize import linear_sum_assignment
-
-    action_logits = out["product_set_action_logits"]
-    atom_logits = out["product_set_atom_logits"]
-    pair_logits = out["product_set_pair_logits"]
-    value_logits = out["product_set_value_logits"]
-    device = action_logits.device
-    bsz, num_slots, _ = action_logits.shape
-    atom_mask = batch["R_atom_mask"].to(device=device).bool()
-    action_gold = batch["product_ar_action_type"].to(device=device).long()
-    atom_i_gold = batch["product_ar_atom_i"].to(device=device).long()
-    atom_j_gold = batch["product_ar_atom_j"].to(device=device).long()
-    value_gold = batch["product_ar_value"].to(device=device).long()
-    valid_gold = batch["product_ar_valid_mask"].to(device=device).bool()
-    noedit_weight = float(loss_cfg.get("product_set_noedit_weight", 0.1) or 0.1)
-    action_balance = str(loss_cfg.get("product_set_action_balance", "balanced") or "balanced").lower()
-    count_beta = float(loss_cfg.get("product_set_count_beta", 2.0) or 2.0)
-    action_weight = torch.ones((AR_NUM_ACTIONS,), device=device, dtype=torch.float32)
-    action_weight[AR_ACTION_STOP] = noedit_weight
-    loss_action = action_logits.new_zeros(())
-    loss_atom = action_logits.new_zeros(())
-    loss_pair = action_logits.new_zeros(())
-    loss_value = action_logits.new_zeros(())
-    loss_count = action_logits.new_zeros(())
-    loss_gold_nll = action_logits.new_zeros(())
-    loss_rc = action_logits.new_zeros(())
-    action_correct = action_logits.new_zeros(())
-    atom_correct = action_logits.new_zeros(())
-    pair_correct = action_logits.new_zeros(())
-    value_correct = action_logits.new_zeros(())
-    rc_f1 = action_logits.new_zeros(())
-    rc_precision = action_logits.new_zeros(())
-    rc_recall = action_logits.new_zeros(())
-    rc_positive_rate = action_logits.new_zeros(())
-    rc_pred_rate = action_logits.new_zeros(())
-    rc_topk_recall = action_logits.new_zeros(())
-    matched_total = action_logits.new_zeros(())
-    atom_total = action_logits.new_zeros(())
-    pair_total = action_logits.new_zeros(())
-    value_total = action_logits.new_zeros(())
-    gold_total = action_logits.new_zeros(())
-    noedit_pred_total = action_logits.new_zeros(())
-    noedit_pred_denom = action_logits.new_tensor(float(bsz * num_slots))
-    count_pred_total = action_logits.new_zeros(())
-    count_argmax_total = action_logits.new_zeros(())
-    count_abs_error_total = action_logits.new_zeros(())
-    gold_nll_total = action_logits.new_zeros(())
-    for bidx in range(bsz):
-        gold_mask = valid_gold[bidx] & (action_gold[bidx] != AR_ACTION_STOP)
-        gold_indices = gold_mask.nonzero(as_tuple=False).flatten()
-        gold_count = action_logits.new_tensor(float(gold_indices.numel()))
-        gold_total = gold_total + gold_count
-        action_target = torch.full((num_slots,), AR_ACTION_STOP, device=device, dtype=torch.long)
-        matched_pairs: list[tuple[int, int]] = []
-        if gold_indices.numel() > 0:
-            atom_logp = _product_set_masked_log_probs(atom_logits[bidx], atom_mask[bidx].unsqueeze(0).expand(num_slots, -1))
-            n_atoms = int(atom_logits.shape[-1])
-            pair_valid = atom_mask[bidx].unsqueeze(0) & atom_mask[bidx].unsqueeze(1)
-            pair_valid = pair_valid & (~torch.eye(n_atoms, device=device, dtype=torch.bool))
-            pair_logp = _product_set_masked_log_probs(
-                pair_logits[bidx].reshape(num_slots, -1),
-                pair_valid.reshape(1, -1).expand(num_slots, -1),
-            )
-            action_logp = F.log_softmax(action_logits[bidx].float(), dim=-1)
-            value_logp = F.log_softmax(value_logits[bidx].float(), dim=-1)
-            costs = []
-            for gold_pos in gold_indices.detach().cpu().tolist():
-                action = int(action_gold[bidx, gold_pos].item())
-                ai = int(atom_i_gold[bidx, gold_pos].item())
-                aj = int(atom_j_gold[bidx, gold_pos].item())
-                value = int(value_gold[bidx, gold_pos].item())
-                action_cost = -action_logp[:, action]
-                value_cost = -value_logp[:, max(0, min(value, value_logits.shape[-1] - 1))]
-                if action in {AR_ACTION_BOND, AR_ACTION_STEREO}:
-                    flat_ij = ai * n_atoms + aj
-                    flat_ji = aj * n_atoms + ai
-                    loc_logp = torch.maximum(pair_logp[:, flat_ij], pair_logp[:, flat_ji])
-                else:
-                    loc_logp = atom_logp[:, ai]
-                total_cost = (
-                    action_cost
-                    + float(loss_cfg.get("product_set_match_locus_weight", 1.0) or 1.0) * (-loc_logp)
-                    + float(loss_cfg.get("product_set_match_value_weight", 0.25) or 0.25) * value_cost
-                )
-                gold_nll = -torch.logsumexp(-total_cost, dim=0)
-                loss_gold_nll = loss_gold_nll + gold_nll.to(dtype=action_logits.dtype)
-                gold_nll_total = gold_nll_total + 1.0
-                costs.append(total_cost.detach().cpu())
-            cost_matrix = torch.stack(costs, dim=1).numpy()
-            row_ind, col_ind = linear_sum_assignment(cost_matrix)
-            for row, col in zip(row_ind.tolist(), col_ind.tolist(), strict=False):
-                gold_pos = int(gold_indices[col].item())
-                action_target[int(row)] = action_gold[bidx, gold_pos]
-                matched_pairs.append((int(row), gold_pos))
-        slot_action_ce = F.cross_entropy(action_logits[bidx].float(), action_target, reduction="none")
-        if action_balance in {"balanced", "split", "posneg"}:
-            pos_slots = action_target != AR_ACTION_STOP
-            neg_slots = ~pos_slots
-            pos_loss = slot_action_ce[pos_slots].mean() if bool(pos_slots.any()) else slot_action_ce.new_zeros(())
-            neg_loss = slot_action_ce[neg_slots].mean() if bool(neg_slots.any()) else slot_action_ce.new_zeros(())
-            loss_action = loss_action + pos_loss + noedit_weight * neg_loss
-        else:
-            loss_action = loss_action + F.cross_entropy(
-                action_logits[bidx].float(),
-                action_target,
-                weight=action_weight,
-                reduction="mean",
-            )
-        action_pred = action_logits[bidx].argmax(dim=-1)
-        action_prob = F.softmax(action_logits[bidx].float(), dim=-1)
-        pred_count = (1.0 - action_prob[:, AR_ACTION_STOP]).sum().to(dtype=action_logits.dtype)
-        argmax_count = (action_pred != AR_ACTION_STOP).float().sum().to(dtype=action_logits.dtype)
-        loss_count = loss_count + F.smooth_l1_loss(
-            pred_count.view(1),
-            gold_count.view(1),
-            beta=count_beta,
-            reduction="mean",
-        )
-        count_pred_total = count_pred_total + pred_count.detach()
-        count_argmax_total = count_argmax_total + argmax_count.detach()
-        count_abs_error_total = count_abs_error_total + (pred_count.detach() - gold_count).abs()
-        noedit_pred_total = noedit_pred_total + (action_pred == AR_ACTION_STOP).float().sum()
-        for slot_idx, gold_pos in matched_pairs:
-            action = int(action_gold[bidx, gold_pos].item())
-            ai = int(atom_i_gold[bidx, gold_pos].item())
-            aj = int(atom_j_gold[bidx, gold_pos].item())
-            value = int(value_gold[bidx, gold_pos].item())
-            matched_total = matched_total + 1.0
-            action_correct = action_correct + (action_pred[slot_idx] == action).float()
-            value_target = torch.tensor(
-                [max(0, min(value, value_logits.shape[-1] - 1))],
-                device=device,
-                dtype=torch.long,
-            )
-            loss_value = loss_value + F.cross_entropy(value_logits[bidx, slot_idx : slot_idx + 1].float(), value_target)
-            value_pred = int(value_logits[bidx, slot_idx].argmax(dim=-1).item())
-            value_correct = value_correct + float(value_pred == int(value_target.item()))
-            value_total = value_total + 1.0
-            if action in {AR_ACTION_BOND, AR_ACTION_STEREO}:
-                n_atoms = int(atom_logits.shape[-1])
-                pair_valid = atom_mask[bidx].unsqueeze(0) & atom_mask[bidx].unsqueeze(1)
-                pair_valid = pair_valid & (~torch.eye(n_atoms, device=device, dtype=torch.bool))
-                pair_flat = pair_logits[bidx, slot_idx].reshape(1, -1).float().masked_fill(
-                    ~pair_valid.reshape(1, -1),
-                    -1.0e9,
-                )
-                target_ij = torch.tensor([ai * n_atoms + aj], device=device, dtype=torch.long)
-                target_ji = torch.tensor([aj * n_atoms + ai], device=device, dtype=torch.long)
-                loss_pair = loss_pair + torch.minimum(
-                    F.cross_entropy(pair_flat, target_ij),
-                    F.cross_entropy(pair_flat, target_ji),
-                )
-                pred_flat = int(pair_flat.argmax(dim=-1).item())
-                pred_i, pred_j = divmod(pred_flat, n_atoms)
-                pair_correct = pair_correct + float({pred_i, pred_j} == {ai, aj})
-                pair_total = pair_total + 1.0
-            else:
-                target_atom = torch.tensor([ai], device=device, dtype=torch.long)
-                atom_slot_logits = atom_logits[bidx, slot_idx : slot_idx + 1].float().masked_fill(
-                    ~atom_mask[bidx].view(1, -1),
-                    -1.0e9,
-                )
-                loss_atom = loss_atom + F.cross_entropy(atom_slot_logits, target_atom)
-                atom_correct = atom_correct + (atom_slot_logits.argmax(dim=-1) == ai).float().sum()
-                atom_total = atom_total + 1.0
-    batch_denom = action_logits.new_tensor(float(max(bsz, 1)))
-    matched_denom = matched_total.clamp_min(1.0)
-    atom_denom = atom_total.clamp_min(1.0)
-    pair_denom = pair_total.clamp_min(1.0)
-    value_denom = value_total.clamp_min(1.0)
-    loss_action = loss_action / batch_denom
-    loss_atom = loss_atom / atom_denom
-    loss_pair = loss_pair / pair_denom
-    loss_value = loss_value / value_denom
-    loss_count = loss_count / batch_denom
-    loss_gold_nll = loss_gold_nll / gold_nll_total.clamp_min(1.0)
-    rc_logits = out.get("product_rc_logits")
-    if rc_logits is not None:
-        rc_logits = rc_logits.to(device=device, dtype=action_logits.dtype)
-        n_atoms = int(rc_logits.shape[-1])
-        atom_valid = atom_mask[:, :n_atoms]
-        if "product_ar_has_supervision" in batch:
-            atom_valid = atom_valid & batch["product_ar_has_supervision"].to(device=device).bool().view(-1, 1)
-        rc_target = torch.zeros_like(atom_valid, dtype=torch.bool)
-        action = action_gold
-        atom_i = atom_i_gold.clamp(0, max(0, n_atoms - 1))
-        atom_j = atom_j_gold.clamp(0, max(0, n_atoms - 1))
-        ar_valid = valid_gold
-        if "product_ar_has_supervision" in batch:
-            ar_valid = ar_valid & batch["product_ar_has_supervision"].to(device=device).bool().view(-1, 1)
-        non_stop = ar_valid & (action != AR_ACTION_STOP)
-        two_atom = non_stop & ((action == AR_ACTION_BOND) | (action == AR_ACTION_STEREO))
-        rows = torch.arange(action.shape[0], device=device).view(-1, 1).expand_as(action)
-        if bool(non_stop.any()):
-            rc_target[rows[non_stop], atom_i[non_stop]] = True
-        if bool(two_atom.any()):
-            rc_target[rows[two_atom], atom_j[two_atom]] = True
-        pos_weight = float(
-            loss_cfg.get(
-                "product_set_rc_pos_weight",
-                loss_cfg.get("product_ar_rc_pos_weight", loss_cfg.get("product_rc_pos_weight", 8.0)),
-            )
-            or 1.0
-        )
-        rc_values = F.binary_cross_entropy_with_logits(rc_logits.float(), rc_target.float(), reduction="none")
-        rc_weights = torch.where(
-            rc_target,
-            torch.full_like(rc_logits, pos_weight, dtype=rc_logits.dtype),
-            torch.ones_like(rc_logits, dtype=rc_logits.dtype),
-        )
-        rc_weights = rc_weights * atom_valid.to(dtype=rc_logits.dtype)
-        loss_rc = (rc_values.to(dtype=rc_logits.dtype) * rc_weights).sum() / rc_weights.sum().clamp_min(1.0)
-        threshold = float(
-            loss_cfg.get(
-                "product_set_rc_threshold",
-                loss_cfg.get("product_ar_rc_threshold", loss_cfg.get("product_rc_threshold", 0.5)),
-            )
-            or 0.5
-        )
-        rc_pred = torch.sigmoid(rc_logits.detach()) >= threshold
-        rc_tp = (rc_pred & rc_target & atom_valid).sum().to(dtype=action_logits.dtype)
-        rc_fp = (rc_pred & (~rc_target) & atom_valid).sum().to(dtype=action_logits.dtype)
-        rc_fn = ((~rc_pred) & rc_target & atom_valid).sum().to(dtype=action_logits.dtype)
-        rc_precision = rc_tp / (rc_tp + rc_fp).clamp_min(1.0)
-        rc_recall = rc_tp / (rc_tp + rc_fn).clamp_min(1.0)
-        rc_f1 = (2.0 * rc_precision * rc_recall) / (rc_precision + rc_recall).clamp_min(1.0e-8)
-        rc_positive_rate = (rc_target & atom_valid).sum().to(dtype=action_logits.dtype) / atom_valid.sum().to(
-            dtype=action_logits.dtype
-        ).clamp_min(1.0)
-        rc_pred_rate = (rc_pred & atom_valid).sum().to(dtype=action_logits.dtype) / atom_valid.sum().to(
-            dtype=action_logits.dtype
-        ).clamp_min(1.0)
-        topk = int(loss_cfg.get("product_set_rc_topk_metric_k", loss_cfg.get("decode_rc_topk", 16)) or 16)
-        if topk > 0 and n_atoms > 0:
-            topk_eff = max(1, min(topk, n_atoms))
-            masked_rc = rc_logits.detach().masked_fill(~atom_valid, -1.0e9)
-            top_idx = masked_rc.topk(topk_eff, dim=-1).indices
-            top_mask = torch.zeros_like(atom_valid)
-            top_mask.scatter_(1, top_idx, True)
-            rc_topk_recall = (top_mask & rc_target & atom_valid).sum().to(dtype=action_logits.dtype) / (
-                rc_target & atom_valid
-            ).sum().to(dtype=action_logits.dtype).clamp_min(1.0)
-    total = (
-        float(loss_cfg.get("lambda_product_set_action", 1.0) or 1.0) * loss_action
-        + float(loss_cfg.get("lambda_product_set_atom", 1.0) or 1.0) * loss_atom
-        + float(loss_cfg.get("lambda_product_set_pair", 1.0) or 1.0) * loss_pair
-        + float(loss_cfg.get("lambda_product_set_value", 1.0) or 1.0) * loss_value
-        + float(loss_cfg.get("lambda_product_set_count", 0.0) or 0.0) * loss_count
-        + float(loss_cfg.get("lambda_product_set_gold_nll", 0.0) or 0.0) * loss_gold_nll
-        + float(
-            loss_cfg.get(
-                "lambda_product_set_rc_bce",
-                loss_cfg.get("lambda_product_rc_bce", loss_cfg.get("lambda_product_ar_rc_bce", 0.0)),
-            )
-            or 0.0
-        )
-        * loss_rc
-    )
-    return {
-        "loss": total,
-        "loss_product_set_total": total,
-        "loss_product_set_action_ce": loss_action,
-        "loss_product_set_atom_ce": loss_atom,
-        "loss_product_set_pair_ce": loss_pair,
-        "loss_product_set_value_ce": loss_value,
-        "loss_product_set_count": loss_count,
-        "loss_product_set_gold_nll": loss_gold_nll,
-        "loss_product_set_rc_bce": loss_rc,
-        "product_set_action_acc": (action_correct / matched_denom).clamp(max=1.0),
-        "product_set_atom_acc": atom_correct / atom_denom,
-        "product_set_pair_acc": pair_correct / pair_denom,
-        "product_set_value_acc": value_correct / value_denom,
-        "product_set_rc_F1": rc_f1.detach(),
-        "product_set_rc_precision": rc_precision.detach(),
-        "product_set_rc_recall": rc_recall.detach(),
-        "product_set_rc_positive_rate": rc_positive_rate.detach(),
-        "product_set_rc_pred_rate": rc_pred_rate.detach(),
-        "product_set_rc_topk_recall": rc_topk_recall.detach(),
-        "product_set_gold_edits": gold_total / batch_denom,
-        "product_set_matched_edits": matched_total / batch_denom,
-        "product_set_noedit_pred_rate": noedit_pred_total / noedit_pred_denom.clamp_min(1.0),
-        "product_set_count_pred": count_pred_total / batch_denom,
-        "product_set_count_argmax": count_argmax_total / batch_denom,
-        "product_set_count_abs_error": count_abs_error_total / batch_denom,
-        "product_ts_guidance_used": out.get(
-            "product_ts_guidance_used",
-            torch.zeros((), device=device, dtype=action_logits.dtype),
-        ),
-    }
-
-
 def make_worker_init_fn(train_cfg: dict[str, Any], rank: int, world_size: int):
     reset_affinity = bool(train_cfg.get("reset_worker_affinity", False))
     raw_affinity = train_cfg.get("worker_cpu_affinity")
@@ -5373,2096 +3132,8 @@ def make_worker_init_fn(train_cfg: dict[str, Any], rank: int, world_size: int):
     return _worker_init_fn
 
 
-def _strip_product_ar_teacher(batch: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in batch.items()
-        if not str(key).startswith("product_ar_") and not str(key).startswith("product_component_")
-    }
-
-
-def _split_mapped_fields(
-    batch: dict[str, Any],
-    bidx: int,
-) -> tuple[str, str]:
-    reactants = ""
-    products = ""
-    reactants_list = batch.get("reactants_mapped") or []
-    products_list = batch.get("products_mapped") or []
-    mapped_list = batch.get("mapped_reaction_smiles") or []
-    if isinstance(reactants_list, str):
-        reactants_list = [reactants_list]
-    if isinstance(products_list, str):
-        products_list = [products_list]
-    if isinstance(mapped_list, str):
-        mapped_list = [mapped_list]
-    if bidx < len(reactants_list):
-        reactants = str(reactants_list[bidx] or "").strip()
-    if bidx < len(products_list):
-        products = str(products_list[bidx] or "").strip()
-    if (not reactants or not products) and bidx < len(mapped_list):
-        mapped = str(mapped_list[bidx] or "").strip()
-        if ">>" in mapped:
-            left, right = mapped.split(">>", 1)
-            reactants = reactants or left.strip()
-            products = products or right.strip()
-        elif mapped.count(">") == 2:
-            parts = mapped.split(">")
-            reactants = reactants or parts[0].strip()
-            products = products or parts[2].strip()
-    return reactants, products
-
-
-def _axis_to_atom_maps(batch: dict[str, Any], bidx: int, n: int) -> list[int]:
-    maps: list[int] = []
-    raw = batch.get("atom_map")
-    if torch.is_tensor(raw):
-        values = raw[bidx, :n].detach().cpu().tolist()
-    else:
-        values = []
-    for axis in range(int(n)):
-        value = int(values[axis]) if axis < len(values) else 0
-        maps.append(value if value > 0 else axis + 1)
-    return maps
-
-
-def _predicted_component_candidates(
-    *,
-    reactant_bond: torch.Tensor,
-    atom_mask: torch.Tensor,
-    axis_maps: list[int],
-    edits: list[ProductEdit],
-) -> dict[str, Any]:
-    device = reactant_bond.device
-    n = int(atom_mask.shape[-1])
-    valid = atom_mask.reshape(-1).to(device=device).bool()[:n]
-    bond = reactant_bond.reshape(-1, n, n)[0].to(device=device).long()
-    adj = (bond > 0) & valid.view(-1, 1) & valid.view(1, -1)
-    adj = adj.clone()
-    map_to_axis = {int(amap): idx for idx, amap in enumerate(axis_maps) if int(amap) > 0}
-    formed = torch.zeros((n,), dtype=torch.bool, device=device)
-    for edit in edits:
-        if int(edit.action_type) == AR_ACTION_STOP:
-            break
-        if int(edit.action_type) != AR_ACTION_BOND:
-            continue
-        ai = map_to_axis.get(int(edit.atom_map_i))
-        aj = map_to_axis.get(int(edit.atom_map_j))
-        if ai is None or aj is None or ai == aj or ai < 0 or aj < 0 or ai >= n or aj >= n:
-            continue
-        if not (bool(valid[ai]) and bool(valid[aj])):
-            continue
-        old_val = int(bond[ai, aj].clamp(0, 4).item())
-        new_val = max(0, min(4, int(edit.value)))
-        adj[ai, aj] = new_val > 0
-        adj[aj, ai] = new_val > 0
-        if old_val == 0 and new_val > 0:
-            formed[ai] = True
-            formed[aj] = True
-    row = _component_tensors_from_graph(
-        adjacency=adj,
-        atom_valid=valid,
-        product_present=None,
-        formed_atom_mask=formed,
-    )
-    keep_maps: list[set[int]] = []
-    for comp in row["components"]:
-        keep_maps.append({int(axis_maps[idx]) for idx in comp if 0 <= idx < len(axis_maps) and int(axis_maps[idx]) > 0})
-    return {
-        "masks": row["masks"],
-        "features": row["features"],
-        "valid": row["valid"],
-        "largest_idx": int(row["largest_idx"]),
-        "keep_maps": keep_maps,
-    }
-
-
-def _topk_log_probs(logits: torch.Tensor, k: int, *, valid_min: float = -1.0e8) -> list[tuple[float, int]]:
-    flat = logits.reshape(-1)
-    valid = flat > float(valid_min)
-    if not bool(valid.any()):
-        return []
-    log_probs = torch.log_softmax(flat.masked_fill(~valid, -1.0e9), dim=-1)
-    top_k = min(max(1, int(k)), int(flat.numel()))
-    values, indices = torch.topk(log_probs, k=top_k)
-    out: list[tuple[float, int]] = []
-    for value, index in zip(values.detach().cpu().tolist(), indices.detach().cpu().tolist(), strict=False):
-        score = float(value)
-        idx = int(index)
-        if math.isfinite(score) and bool(valid[idx].item()):
-            out.append((score, idx))
-    return out
-
-
-def _product_edit_from_prediction(
-    action: int,
-    atom_i: int,
-    atom_j: int,
-    value: int,
-    axis_maps: list[int],
-) -> ProductEdit:
-    ai = int(atom_i)
-    aj = int(atom_j)
-    map_i = int(axis_maps[ai]) if 0 <= ai < len(axis_maps) else ai + 1
-    map_j = int(axis_maps[aj]) if 0 <= aj < len(axis_maps) else aj + 1
-    if int(action) == AR_ACTION_STOP:
-        return ProductEdit(AR_ACTION_STOP)
-    if int(action) == AR_ACTION_BOND:
-        return ProductEdit(AR_ACTION_BOND, map_i, map_j, int(value))
-    if int(action) == AR_ACTION_CHARGE:
-        return ProductEdit(AR_ACTION_CHARGE, map_i, 0, int(value))
-    if int(action) == AR_ACTION_CHIRAL:
-        return ProductEdit(AR_ACTION_CHIRAL, map_i, 0, int(value))
-    if int(action) == AR_ACTION_STEREO:
-        return ProductEdit(AR_ACTION_STEREO, map_i, map_j, int(value))
-    if int(action) == AR_ACTION_ATOM:
-        return ProductEdit(AR_ACTION_ATOM, map_i, 0, int(value))
-    if int(action) == AR_ACTION_EXPLICIT_H:
-        return ProductEdit(AR_ACTION_EXPLICIT_H, map_i, 0, int(value), explicit_h_no_implicit=int(value) > 0)
-    raise ValueError(f"unsupported Product AR action {action}")
-
-
-def _flat_append_prefix(
-    prefix_token: tuple[int, ...],
-    prefix_atom: tuple[int, ...],
-    prefix_is_atom: tuple[bool, ...],
-    prefix_pair: tuple[int, ...] = tuple(),
-    prefix_is_pair: tuple[bool, ...] = tuple(),
-    *,
-    token_id: int,
-    atom_id: int = 0,
-    is_atom: bool = False,
-    pair_id: int = 0,
-    is_pair: bool = False,
-) -> tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...], tuple[int, ...], tuple[bool, ...]]:
-    return (
-        (*prefix_token, int(token_id)),
-        (*prefix_atom, int(atom_id)),
-        (*prefix_is_atom, bool(is_atom)),
-        (*prefix_pair, int(pair_id)),
-        (*prefix_is_pair, bool(is_pair)),
-    )
-
-
-def _masked_zscore_last(values: torch.Tensor, mask: torch.Tensor, *, eps: float = 1.0e-6) -> torch.Tensor:
-    mask = mask.to(device=values.device).bool()
-    if mask.shape != values.shape:
-        mask = torch.broadcast_to(mask, values.shape)
-    work = values.float().masked_fill(~mask, 0.0)
-    count = mask.sum(dim=-1, keepdim=True).clamp_min(1).to(dtype=work.dtype)
-    mean = work.sum(dim=-1, keepdim=True) / count
-    centered = (values.float() - mean).masked_fill(~mask, 0.0)
-    var = (centered * centered).sum(dim=-1, keepdim=True) / count
-    z = centered / torch.sqrt(var.clamp_min(float(eps) * float(eps)))
-    return z.to(dtype=values.dtype).masked_fill(~mask, 0.0)
-
-
-_COMPONENT_LOGIT_FUSION_MODES = {"component_zscore", "weighted_zscore", "zscore"}
-
-
-def _component_logit_fusion_enabled(value: Any) -> bool:
-    return str(value or "raw_sum").lower() in _COMPONENT_LOGIT_FUSION_MODES
-
-
-@torch.no_grad()
-def _decode_product_ar_flat_one(
-    decoder: torch.nn.Module,
-    *,
-    pair: torch.Tensor,
-    atom: torch.Tensor,
-    atom_mask: torch.Tensor,
-    reactant_bond: torch.Tensor | None = None,
-    rc_logits: torch.Tensor | None = None,
-    axis_maps: list[int],
-    beam_size: int,
-    max_steps: int,
-    pair_topk: int,
-    atom_topk: int,
-    value_topk: int,
-    stop_logit_bias: float = 0.0,
-    min_edits_before_stop: int = 0,
-    allow_drop_action: bool = True,
-    rc_gating: bool = False,
-    rc_topk: int = 16,
-    rc_pair_mode: str = "both",
-    rc_include_reactant_neighbors: bool = False,
-    rc_bias_weight: float = 0.0,
-    rc_atom_bias_weight: float | None = None,
-    rc_pair_bias_weight: float | None = None,
-    rc_bias_score: str = "prob",
-    rc_pair_bias_mode: str = "mean",
-    rc_bias_normalize: bool = False,
-    pair_logit_fusion: str = "raw_sum",
-    pair_dynamic_z_weight: float = 1.0,
-    pair_static_z_weight: float = 1.0,
-    pointer_logit_fusion: str = "raw_sum",
-    pointer_dynamic_z_weight: float = 1.0,
-    pointer_static_z_weight: float = 1.0,
-    pointer_atom_prior_z_weight: float = 0.0,
-    no_repeat_action_pair: bool = False,
-    no_repeat_action_atom: bool = False,
-    joint_pair_actions: bool = False,
-    joint_pair_topk: int = 0,
-    joint_pair_logprob_weight: float = 1.0,
-    joint_pair_logit_bonus_weight: float = 0.0,
-    joint_pair_logit_bonus_clamp: float = 4.0,
-    joint_pair_targets: str = "bond",
-    joint_pair_keep_plain_action: bool = False,
-    length_norm_alpha: float = 0.0,
-) -> list[dict[str, Any]]:
-    device = atom.device
-    beam = max(1, int(beam_size))
-    max_steps = max(1, min(int(max_steps), int(getattr(decoder, "max_steps", max_steps))))
-    action_ids = tuple(int(x) for x in FLAT_ACTION_TOKENS if bool(allow_drop_action) or int(x) != FLAT_TOKEN_DROP)
-
-    beams: list[dict[str, Any]] = [
-        {
-            "score": 0.0,
-            "prefix_token": tuple(),
-            "prefix_atom": tuple(),
-            "prefix_is_atom": tuple(),
-            "prefix_pair": tuple(),
-            "prefix_is_pair": tuple(),
-            "edits": [],
-            "used_action_pairs": tuple(),
-            "used_action_atoms": tuple(),
-            "state": {"expect": "action", "action_token": None, "atom_i": None},
-            "stopped": False,
-        }
-    ]
-
-    pair_base = pair.to(device=device)
-    atom_base = atom.to(device=device)
-    mask_base = atom_mask.to(device=device).bool()
-    n = int(atom_base.shape[1])
-    use_pair_tokens = bool(getattr(decoder, "uses_flat_pair_tokens", False))
-    center_mask_base = mask_base.view(-1).clone()
-    pair_gate_flat: torch.Tensor | None = None
-    rc_score_base: torch.Tensor | None = None
-    pair_bias_flat: torch.Tensor | None = None
-    rc_atom_bias_weight = float(rc_bias_weight if rc_atom_bias_weight is None else rc_atom_bias_weight)
-    rc_pair_bias_weight = float(rc_bias_weight if rc_pair_bias_weight is None else rc_pair_bias_weight)
-    if float(rc_atom_bias_weight) != 0.0 or float(rc_pair_bias_weight) != 0.0:
-        if rc_logits is None:
-            raise RuntimeError("product.decode_rc_bias_weight != 0 requires product_rc_logits from the AR encoder")
-        valid_atoms = mask_base.view(-1).bool()
-        rc_row = rc_logits.to(device=device).reshape(-1)[:n].to(dtype=atom_base.dtype)
-        if str(rc_bias_score or "prob").lower() in {"logit", "logits", "raw"}:
-            rc_score_base = rc_row.clamp(-8.0, 8.0).masked_fill(~valid_atoms, 0.0)
-        else:
-            rc_score_base = torch.sigmoid(rc_row).masked_fill(~valid_atoms, 0.0)
-        pair_score = rc_score_base.view(n, 1) + rc_score_base.view(1, n)
-        if str(rc_pair_bias_mode or "mean").lower() in {"mean", "avg", "average"}:
-            pair_score = 0.5 * pair_score
-        if float(rc_pair_bias_weight) != 0.0:
-            pair_bias_flat = pair_score.reshape(-1)
-    if bool(rc_gating):
-        if rc_logits is None:
-            raise RuntimeError("product.decode_rc_gating=true requires product_rc_logits from the AR encoder")
-        valid_atoms = mask_base.view(-1).bool()
-        rc_row = rc_logits.to(device=device).reshape(-1)[:n].to(dtype=atom_base.dtype)
-        valid_count = int(valid_atoms.sum().item())
-        if valid_count > 0:
-            topk_eff = max(1, min(int(rc_topk), valid_count))
-            masked_rc = rc_row.masked_fill(~valid_atoms, -1.0e9)
-            center_mask_base = torch.zeros_like(valid_atoms)
-            center_mask_base.scatter_(0, masked_rc.topk(topk_eff).indices, True)
-            if bool(rc_include_reactant_neighbors) and reactant_bond is not None:
-                rb = reactant_bond.to(device=device).long().view(-1, n, n)[0]
-                center_mask_base = center_mask_base | ((rb > 0) & center_mask_base.view(1, -1)).any(dim=1)
-                center_mask_base = center_mask_base & valid_atoms
-        pair_valid = valid_atoms.view(n, 1) & valid_atoms.view(1, n)
-        mode = str(rc_pair_mode or "both").lower()
-        if mode == "any":
-            pair_center = center_mask_base.view(n, 1) | center_mask_base.view(1, n)
-        else:
-            pair_center = center_mask_base.view(n, 1) & center_mask_base.view(1, n)
-        upper = torch.triu(torch.ones((n, n), device=device, dtype=torch.bool), diagonal=1)
-        pair_gate_flat = (pair_valid & pair_center & upper).reshape(-1)
-    memory_base = None
-    if hasattr(decoder, "prepare_decode_memory") and hasattr(decoder, "next_logits_from_memory"):
-        memory_base = decoder.prepare_decode_memory(pair_base, atom_base, mask_base)
-    elif hasattr(decoder, "prepare_memory") and hasattr(decoder, "next_logits_from_memory"):
-        memory_base = decoder.prepare_memory(pair_base, atom_base, mask_base)
-
-    target_name = str(joint_pair_targets or "bond").lower()
-    if target_name in {"bond", "bonds"}:
-        joint_pair_action_ids = {FLAT_TOKEN_BOND}
-    elif target_name in {"stereo"}:
-        joint_pair_action_ids = {FLAT_TOKEN_STEREO}
-    else:
-        joint_pair_action_ids = {FLAT_TOKEN_BOND, FLAT_TOKEN_STEREO}
-    joint_pair_topk_eff = int(joint_pair_topk) if int(joint_pair_topk or 0) > 0 else int(pair_topk)
-    joint_pair_topk_eff = max(1, joint_pair_topk_eff)
-    pair_component_fusion = _component_logit_fusion_enabled(pair_logit_fusion)
-    pointer_component_fusion = _component_logit_fusion_enabled(pointer_logit_fusion)
-    value_as_head_decode = bool(getattr(decoder, "value_as_head", False))
-    needs_logit_components = bool(pair_component_fusion or pointer_component_fusion or value_as_head_decode)
-
-    def _canonical_pair_id(pair_id: int) -> int:
-        ai = int(pair_id) // n
-        aj = int(pair_id) % n
-        lo, hi = (ai, aj) if ai <= aj else (aj, ai)
-        return int(lo * n + hi)
-
-    def _mask_used_action_pairs(masked: torch.Tensor, item: dict[str, Any], action_token: int) -> torch.Tensor:
-        if not bool(no_repeat_action_pair):
-            return masked
-        used = tuple(item.get("used_action_pairs", tuple()))
-        if not used:
-            return masked
-        out = masked.clone()
-        for used_action, used_pair in used:
-            if int(used_action) == int(action_token):
-                pair_id = _canonical_pair_id(int(used_pair))
-                if 0 <= pair_id < int(out.numel()):
-                    out[pair_id] = -1.0e9
-        return out
-
-    def _mask_used_action_atoms(masked: torch.Tensor, item: dict[str, Any], action_token: int) -> torch.Tensor:
-        if not bool(no_repeat_action_atom) or int(action_token) not in {
-            FLAT_TOKEN_CHARGE,
-            FLAT_TOKEN_CHIRAL,
-            FLAT_TOKEN_DROP,
-            FLAT_TOKEN_EXPLICIT_H,
-        }:
-            return masked
-        used = tuple(item.get("used_action_atoms", tuple()))
-        if not used:
-            return masked
-        out = masked.clone()
-        for used_action, used_atom in used:
-            if int(used_action) == int(action_token):
-                atom_id = int(used_atom)
-                if 0 <= atom_id < int(out.numel()):
-                    out[atom_id] = -1.0e9
-        return out
-
-    def _append_used_action_pair(item: dict[str, Any], action_token: int, ai: int, aj: int) -> tuple[tuple[int, int], ...]:
-        used = tuple((int(a), int(p)) for a, p in item.get("used_action_pairs", tuple()))
-        if int(action_token) not in {FLAT_TOKEN_BOND, FLAT_TOKEN_STEREO}:
-            return used
-        lo, hi = (int(ai), int(aj)) if int(ai) <= int(aj) else (int(aj), int(ai))
-        return (*used, (int(action_token), int(lo * n + hi)))
-
-    def _append_used_action_atom(item: dict[str, Any], action_token: int, atom_id: int) -> tuple[tuple[int, int], ...]:
-        used = tuple((int(a), int(x)) for a, x in item.get("used_action_atoms", tuple()))
-        if int(action_token) not in {FLAT_TOKEN_CHARGE, FLAT_TOKEN_CHIRAL, FLAT_TOKEN_DROP, FLAT_TOKEN_EXPLICIT_H}:
-            return used
-        return (*used, (int(action_token), int(atom_id)))
-
-    def _expand_memory(base: Any, rows: int) -> Any:
-        if isinstance(base, dict):
-            return {key: value.expand(rows, *value.shape[1:]) for key, value in base.items()}
-        return base.expand(rows, *base.shape[1:])
-
-    for _ in range(max_steps):
-        active = [idx for idx, item in enumerate(beams) if not bool(item["stopped"]) and float(item["score"]) > -1.0e8]
-        if not active:
-            break
-        prefix_len = max((len(beams[idx]["prefix_token"]) for idx in active), default=0)
-        prefix_token = torch.zeros((len(active), prefix_len), device=device, dtype=torch.long)
-        prefix_atom = torch.zeros((len(active), prefix_len), device=device, dtype=torch.long)
-        prefix_is_atom = torch.zeros((len(active), prefix_len), device=device, dtype=torch.bool)
-        prefix_pair = torch.zeros((len(active), prefix_len), device=device, dtype=torch.long)
-        prefix_is_pair = torch.zeros((len(active), prefix_len), device=device, dtype=torch.bool)
-        for row, beam_idx in enumerate(active):
-            item = beams[beam_idx]
-            item_len = len(item["prefix_token"])
-            if item_len:
-                prefix_token[row, :item_len] = torch.as_tensor(
-                    item["prefix_token"], device=device, dtype=torch.long
-                )
-                prefix_atom[row, :item_len] = torch.as_tensor(item["prefix_atom"], device=device, dtype=torch.long)
-                prefix_is_atom[row, :item_len] = torch.as_tensor(
-                    item["prefix_is_atom"], device=device, dtype=torch.bool
-                )
-                pair_values = item.get("prefix_pair", tuple())
-                is_pair_values = item.get("prefix_is_pair", tuple())
-                if pair_values:
-                    prefix_pair[row, : len(pair_values)] = torch.as_tensor(
-                        pair_values, device=device, dtype=torch.long
-                    )
-                if is_pair_values:
-                    prefix_is_pair[row, : len(is_pair_values)] = torch.as_tensor(
-                        is_pair_values,
-                        device=device,
-                        dtype=torch.bool,
-                    )
-        mask_batch = mask_base.expand(len(active), -1)
-        logit_components: dict[str, torch.Tensor] | None = None
-        if memory_base is not None:
-            if needs_logit_components:
-                token_logits, pointer_logits, pair_logits, logit_components = decoder.next_logits_from_memory(
-                    _expand_memory(memory_base, len(active)),
-                    mask_batch,
-                    prefix_token_id=prefix_token,
-                    prefix_atom=prefix_atom,
-                    prefix_is_atom=prefix_is_atom,
-                    prefix_pair=prefix_pair,
-                    prefix_is_pair=prefix_is_pair,
-                    return_components=True,
-                )
-            else:
-                token_logits, pointer_logits, pair_logits = decoder.next_logits_from_memory(
-                    _expand_memory(memory_base, len(active)),
-                    mask_batch,
-                    prefix_token_id=prefix_token,
-                    prefix_atom=prefix_atom,
-                    prefix_is_atom=prefix_is_atom,
-                    prefix_pair=prefix_pair,
-                    prefix_is_pair=prefix_is_pair,
-                )
-        else:
-            if needs_logit_components:
-                raise RuntimeError("component z-score decode requires decoder.next_logits_from_memory(return_components=True)")
-            pair_batch = pair_base.expand(len(active), -1, -1, -1)
-            atom_batch = atom_base.expand(len(active), -1, -1)
-            token_logits, pointer_logits, pair_logits = decoder.next_logits(
-                pair_batch,
-                atom_batch,
-                mask_batch,
-                prefix_token_id=prefix_token,
-                prefix_atom=prefix_atom,
-                prefix_is_atom=prefix_is_atom,
-                prefix_pair=prefix_pair,
-                prefix_is_pair=prefix_is_pair,
-            )
-        if pointer_component_fusion:
-            if logit_components is None:
-                raise RuntimeError("pointer component z-score decode did not receive decoder logit components")
-            pointer_dynamic_logits = logit_components.get("pointer_dynamic_logits")
-            pointer_pair_bias_logits = logit_components.get("pointer_pair_bias_logits")
-            pointer_atom_prior_logits = logit_components.get("pointer_atom_prior_logits")
-            if pointer_dynamic_logits is None:
-                raise RuntimeError("pointer component z-score decode requires dynamic pointer logits")
-            if pointer_dynamic_logits.shape != pointer_logits.shape:
-                raise RuntimeError(
-                    "pointer component logits must match pointer logits: "
-                    f"pointer={tuple(pointer_logits.shape)} dynamic={tuple(pointer_dynamic_logits.shape)}"
-                )
-            pointer_valid = mask_batch.bool()
-            pointer_logits = float(pointer_dynamic_z_weight) * _masked_zscore_last(pointer_dynamic_logits, pointer_valid)
-            if float(pointer_static_z_weight) != 0.0:
-                if pointer_pair_bias_logits is None:
-                    raise RuntimeError("nonzero pointer_static_z_weight requires pair-bias pointer logits")
-                if pointer_pair_bias_logits.shape != pointer_logits.shape:
-                    raise RuntimeError(
-                        "pointer pair-bias logits must match pointer logits: "
-                        f"pointer={tuple(pointer_logits.shape)} bias={tuple(pointer_pair_bias_logits.shape)}"
-                    )
-                pointer_logits = pointer_logits + float(pointer_static_z_weight) * _masked_zscore_last(
-                    pointer_pair_bias_logits,
-                    pointer_valid,
-                )
-            if float(pointer_atom_prior_z_weight) != 0.0:
-                if pointer_atom_prior_logits is None:
-                    raise RuntimeError("nonzero pointer_atom_prior_z_weight requires atom-locus prior logits")
-                if pointer_atom_prior_logits.shape != pointer_logits.shape:
-                    raise RuntimeError(
-                        "pointer atom-prior logits must match pointer logits during decode: "
-                        f"pointer={tuple(pointer_logits.shape)} atom_prior={tuple(pointer_atom_prior_logits.shape)}"
-                    )
-                pointer_logits = pointer_logits + float(pointer_atom_prior_z_weight) * _masked_zscore_last(
-                    pointer_atom_prior_logits,
-                    pointer_valid,
-                )
-            if float(rc_atom_bias_weight) != 0.0:
-                if rc_score_base is None:
-                    raise RuntimeError("pointer component z-score decode with nonzero RC weight requires product_rc_logits")
-                pointer_logits = pointer_logits + float(rc_atom_bias_weight) * _masked_zscore_last(
-                    rc_score_base.view(1, -1).expand_as(pointer_logits),
-                    pointer_valid,
-                )
-            pointer_logits = pointer_logits.masked_fill(~pointer_valid, -1.0e9)
-        if pair_component_fusion:
-            if pair_logits is None:
-                raise RuntimeError("pair component z-score decode requires pair logits")
-            if logit_components is None:
-                raise RuntimeError("pair component z-score decode did not receive decoder logit components")
-            pair_dynamic_logits = logit_components.get("pair_dynamic_logits")
-            pair_static_logits = logit_components.get("pair_static_logits")
-            if pair_dynamic_logits is None or pair_static_logits is None:
-                raise RuntimeError("pair component z-score decode requires dynamic and static pair logits")
-            if pair_dynamic_logits.shape != pair_logits.shape:
-                raise RuntimeError(
-                    "pair dynamic logits must match pair logits: "
-                    f"pair={tuple(pair_logits.shape)} dynamic={tuple(pair_dynamic_logits.shape)}"
-                )
-            if pair_static_logits.ndim == 1:
-                pair_static_step = pair_static_logits.view(1, -1).expand_as(pair_logits)
-            elif pair_static_logits.ndim == 2 and pair_static_logits.shape[0] == pair_logits.shape[0]:
-                pair_static_step = pair_static_logits
-            else:
-                raise RuntimeError(
-                    "pair static logits must be [K] or [B,K] during decode: "
-                    f"static={tuple(pair_static_logits.shape)} pair={tuple(pair_logits.shape)}"
-                )
-            pair_valid = pair_logits > -1.0e8
-            pair_logits = (
-                float(pair_dynamic_z_weight) * _masked_zscore_last(pair_dynamic_logits, pair_valid)
-                + float(pair_static_z_weight) * _masked_zscore_last(pair_static_step, pair_valid)
-            )
-            if float(rc_pair_bias_weight) != 0.0:
-                if pair_bias_flat is None:
-                    raise RuntimeError("pair component z-score decode with nonzero RC weight requires product_rc_logits")
-                pair_logits = pair_logits + float(rc_pair_bias_weight) * _masked_zscore_last(
-                    pair_bias_flat.view(1, -1).expand_as(pair_logits),
-                    pair_valid,
-                )
-            pair_logits = pair_logits.masked_fill(~pair_valid, -1.0e9)
-        if rc_score_base is not None:
-            if bool(rc_bias_normalize):
-                pointer_valid = mask_batch.bool()
-                if float(rc_atom_bias_weight) != 0.0 and not pointer_component_fusion:
-                    pointer_base = _masked_zscore_last(pointer_logits, pointer_valid)
-                    pointer_rc = _masked_zscore_last(rc_score_base.view(1, -1).expand_as(pointer_logits), pointer_valid)
-                    pointer_logits = (pointer_base + float(rc_atom_bias_weight) * pointer_rc).masked_fill(
-                        ~pointer_valid,
-                        -1.0e9,
-                    )
-            elif float(rc_atom_bias_weight) != 0.0 and not pointer_component_fusion:
-                pointer_logits = pointer_logits + float(rc_atom_bias_weight) * rc_score_base.view(1, -1)
-            if pair_logits is not None and pair_bias_flat is not None and not pair_component_fusion:
-                if bool(rc_bias_normalize):
-                    pair_valid = pair_logits > -1.0e8
-                    pair_base = _masked_zscore_last(pair_logits, pair_valid)
-                    pair_rc = _masked_zscore_last(pair_bias_flat.view(1, -1).expand_as(pair_logits), pair_valid)
-                    pair_logits = (pair_base + float(rc_pair_bias_weight) * pair_rc).masked_fill(~pair_valid, -1.0e9)
-                else:
-                    pair_logits = pair_logits + float(rc_pair_bias_weight) * pair_bias_flat.view(1, -1)
-
-        candidates: list[dict[str, Any]] = []
-        for row, beam_idx in enumerate(active):
-            item = beams[beam_idx]
-            state = dict(item["state"])
-            base_score = float(item["score"])
-            expect = str(state.get("expect", "action"))
-            if expect == "action":
-                masked = token_logits[row].new_full(token_logits[row].shape, -1.0e9)
-                masked[list(action_ids)] = token_logits[row, list(action_ids)]
-                if len(item["edits"]) < int(min_edits_before_stop):
-                    masked[FLAT_TOKEN_STOP] = -1.0e9
-                elif float(stop_logit_bias) != 0.0:
-                    masked[FLAT_TOKEN_STOP] = masked[FLAT_TOKEN_STOP] + float(stop_logit_bias)
-                for lp, token_id in _topk_log_probs(masked, len(action_ids)):
-                    if (
-                        bool(joint_pair_actions)
-                        and bool(use_pair_tokens)
-                        and int(token_id) in joint_pair_action_ids
-                        and pair_logits is not None
-                    ):
-                        pair_masked = pair_logits[row].clone()
-                        if pair_gate_flat is not None:
-                            pair_masked = pair_masked.masked_fill(~pair_gate_flat, -1.0e9)
-                        pair_masked = _mask_used_action_pairs(pair_masked, item, int(token_id))
-                        valid_pair_values = pair_masked[pair_masked > -1.0e8].float()
-                        pair_center = valid_pair_values.mean() if valid_pair_values.numel() else pair_masked.new_tensor(0.0)
-                        pair_scale = (
-                            valid_pair_values.std(unbiased=False).clamp_min(1.0)
-                            if valid_pair_values.numel() > 1
-                            else pair_masked.new_tensor(1.0)
-                        )
-                        joint_added = False
-                        for pair_lp, pair_id in _topk_log_probs(pair_masked, joint_pair_topk_eff):
-                            action_prefix = _flat_append_prefix(
-                                item["prefix_token"],
-                                item["prefix_atom"],
-                                item["prefix_is_atom"],
-                                item.get("prefix_pair", tuple()),
-                                item.get("prefix_is_pair", tuple()),
-                                token_id=token_id,
-                            )
-                            pair_prefix = _flat_append_prefix(
-                                action_prefix[0],
-                                action_prefix[1],
-                                action_prefix[2],
-                                action_prefix[3],
-                                action_prefix[4],
-                                token_id=FLAT_TOKEN_ATOM_REF,
-                                pair_id=pair_id,
-                                is_pair=True,
-                            )
-                            pair_z = ((pair_masked.reshape(-1)[int(pair_id)].float() - pair_center) / pair_scale).clamp(
-                                -float(joint_pair_logit_bonus_clamp),
-                                float(joint_pair_logit_bonus_clamp),
-                            )
-                            ai = int(pair_id // n)
-                            aj = int(pair_id % n)
-                            candidates.append(
-                                {
-                                    "score": base_score
-                                    + lp
-                                    + float(joint_pair_logprob_weight) * pair_lp
-                                    + float(joint_pair_logit_bonus_weight) * float(pair_z.item()),
-                                    "prefix_token": pair_prefix[0],
-                                    "prefix_atom": pair_prefix[1],
-                                    "prefix_is_atom": pair_prefix[2],
-                                    "prefix_pair": pair_prefix[3],
-                                    "prefix_is_pair": pair_prefix[4],
-                                    "edits": list(item["edits"]),
-                                    "used_action_pairs": tuple(item.get("used_action_pairs", tuple())),
-                                    "used_action_atoms": tuple(item.get("used_action_atoms", tuple())),
-                                    "state": {
-                                        "expect": "value",
-                                        "action_token": int(token_id),
-                                        "atom_i": ai,
-                                        "atom_j": aj,
-                                    },
-                                    "stopped": False,
-                                }
-                            )
-                            joint_added = True
-                        if joint_added and not bool(joint_pair_keep_plain_action):
-                            continue
-                    new_prefix = _flat_append_prefix(
-                        item["prefix_token"],
-                        item["prefix_atom"],
-                        item["prefix_is_atom"],
-                        item.get("prefix_pair", tuple()),
-                        item.get("prefix_is_pair", tuple()),
-                        token_id=token_id,
-                    )
-                    if int(token_id) == FLAT_TOKEN_STOP:
-                        candidates.append(
-                            {
-                                "score": base_score + lp,
-                                "prefix_token": new_prefix[0],
-                                "prefix_atom": new_prefix[1],
-                                "prefix_is_atom": new_prefix[2],
-                                "prefix_pair": new_prefix[3],
-                                "prefix_is_pair": new_prefix[4],
-                                "edits": [*item["edits"], ProductEdit(AR_ACTION_STOP)],
-                                "used_action_pairs": tuple(item.get("used_action_pairs", tuple())),
-                                "used_action_atoms": tuple(item.get("used_action_atoms", tuple())),
-                                "state": {"expect": "action", "action_token": None, "atom_i": None},
-                                "stopped": True,
-                            }
-                        )
-                        continue
-                    candidates.append(
-                        {
-                            "score": base_score + lp,
-                            "prefix_token": new_prefix[0],
-                            "prefix_atom": new_prefix[1],
-                            "prefix_is_atom": new_prefix[2],
-                            "prefix_pair": new_prefix[3],
-                            "prefix_is_pair": new_prefix[4],
-                            "edits": list(item["edits"]),
-                            "used_action_pairs": tuple(item.get("used_action_pairs", tuple())),
-                            "used_action_atoms": tuple(item.get("used_action_atoms", tuple())),
-                            "state": {
-                                "expect": "pair" if use_pair_tokens and int(token_id) in {FLAT_TOKEN_BOND, FLAT_TOKEN_STEREO} else "atom1",
-                                "action_token": int(token_id),
-                                "atom_i": None,
-                            },
-                            "stopped": False,
-                        }
-                    )
-            elif expect == "pair":
-                if pair_logits is None:
-                    continue
-                masked = pair_logits[row].clone()
-                if pair_gate_flat is not None:
-                    masked = masked.masked_fill(~pair_gate_flat, -1.0e9)
-                action_token = int(state["action_token"])
-                masked = _mask_used_action_pairs(masked, item, action_token)
-                for lp, pair_id in _topk_log_probs(masked, int(pair_topk)):
-                    ai = int(pair_id // n)
-                    aj = int(pair_id % n)
-                    new_prefix = _flat_append_prefix(
-                        item["prefix_token"],
-                        item["prefix_atom"],
-                        item["prefix_is_atom"],
-                        item.get("prefix_pair", tuple()),
-                        item.get("prefix_is_pair", tuple()),
-                        token_id=FLAT_TOKEN_ATOM_REF,
-                        pair_id=pair_id,
-                        is_pair=True,
-                    )
-                    candidates.append(
-                        {
-                            "score": base_score + lp,
-                            "prefix_token": new_prefix[0],
-                            "prefix_atom": new_prefix[1],
-                            "prefix_is_atom": new_prefix[2],
-                            "prefix_pair": new_prefix[3],
-                            "prefix_is_pair": new_prefix[4],
-                            "edits": list(item["edits"]),
-                            "used_action_pairs": tuple(item.get("used_action_pairs", tuple())),
-                            "used_action_atoms": tuple(item.get("used_action_atoms", tuple())),
-                            "state": {
-                                "expect": "value",
-                                "action_token": action_token,
-                                "atom_i": ai,
-                                "atom_j": aj,
-                            },
-                            "stopped": False,
-                        }
-                    )
-            elif expect in {"atom1", "atom2"}:
-                masked = pointer_logits[row].clone()
-                if bool(rc_gating):
-                    masked = masked.masked_fill(~center_mask_base, -1.0e9)
-                if expect == "atom2" and state.get("atom_i") is not None:
-                    masked[int(state["atom_i"])] = -1.0e9
-                if expect == "atom1":
-                    masked = _mask_used_action_atoms(masked, item, int(state["action_token"]))
-                for lp, atom_id in _topk_log_probs(masked, int(atom_topk)):
-                    action_token = int(state["action_token"])
-                    new_prefix = _flat_append_prefix(
-                        item["prefix_token"],
-                        item["prefix_atom"],
-                        item["prefix_is_atom"],
-                        item.get("prefix_pair", tuple()),
-                        item.get("prefix_is_pair", tuple()),
-                        token_id=FLAT_TOKEN_ATOM_REF,
-                        atom_id=atom_id,
-                        is_atom=True,
-                    )
-                    if expect == "atom1":
-                        if action_token in {FLAT_TOKEN_BOND, FLAT_TOKEN_STEREO}:
-                            next_state = {"expect": "atom2", "action_token": action_token, "atom_i": int(atom_id)}
-                            next_edits = list(item["edits"])
-                            next_used_action_atoms = tuple(item.get("used_action_atoms", tuple()))
-                        elif action_token == FLAT_TOKEN_DROP:
-                            edit = _product_edit_from_prediction(AR_ACTION_ATOM, int(atom_id), 0, 0, axis_maps)
-                            next_state = {"expect": "action", "action_token": None, "atom_i": None}
-                            next_edits = [*item["edits"], edit]
-                            next_used_action_atoms = _append_used_action_atom(item, action_token, int(atom_id))
-                        else:
-                            next_state = {"expect": "value", "action_token": action_token, "atom_i": int(atom_id)}
-                            next_edits = list(item["edits"])
-                            next_used_action_atoms = tuple(item.get("used_action_atoms", tuple()))
-                    else:
-                        next_state = {
-                            "expect": "value",
-                            "action_token": action_token,
-                            "atom_i": int(state["atom_i"]),
-                            "atom_j": int(atom_id),
-                        }
-                        next_edits = list(item["edits"])
-                        next_used_action_atoms = tuple(item.get("used_action_atoms", tuple()))
-                    candidates.append(
-                        {
-                            "score": base_score + lp,
-                            "prefix_token": new_prefix[0],
-                            "prefix_atom": new_prefix[1],
-                            "prefix_is_atom": new_prefix[2],
-                            "prefix_pair": new_prefix[3],
-                            "prefix_is_pair": new_prefix[4],
-                            "edits": next_edits,
-                            "used_action_pairs": tuple(item.get("used_action_pairs", tuple())),
-                            "used_action_atoms": next_used_action_atoms,
-                            "state": next_state,
-                            "stopped": False,
-                        }
-                    )
-            elif expect == "value":
-                action_token = int(state["action_token"])
-                if bool(value_as_head_decode):
-                    if logit_components is None:
-                        raise RuntimeError("product_ar_value_as_head decode requires value head logits")
-                    if action_token == FLAT_TOKEN_BOND:
-                        value_key = "bond_value_logits"
-                    elif action_token == FLAT_TOKEN_CHARGE:
-                        value_key = "charge_value_logits"
-                    elif action_token == FLAT_TOKEN_CHIRAL:
-                        value_key = "chiral_value_logits"
-                    elif action_token == FLAT_TOKEN_STEREO:
-                        value_key = "stereo_value_logits"
-                    elif action_token == FLAT_TOKEN_EXPLICIT_H:
-                        value_key = "explicit_h_value_logits"
-                    else:
-                        value_key = "atom_value_logits"
-                    if value_key not in logit_components:
-                        raise RuntimeError(f"product_ar_value_as_head decode missing {value_key}")
-                    value_items = [
-                        (lp, int(value), None)
-                        for lp, value in _topk_log_probs(logit_components[value_key][row], int(value_topk), valid_min=-1.0e20)
-                    ]
-                else:
-                    start, end = decoder.allowed_value_range_for_action(action_token)
-                    if end <= start:
-                        continue
-                    masked = token_logits[row].new_full(token_logits[row].shape, -1.0e9)
-                    masked[start:end] = token_logits[row, start:end]
-                    value_items = [
-                        (lp, decoder.token_value_for_action(action_token, token_id), int(token_id))
-                        for lp, token_id in _topk_log_probs(masked, int(value_topk))
-                    ]
-                for lp, value, token_id in value_items:
-                    action = decoder.token_to_ar_action(action_token)
-                    ai = int(state.get("atom_i", 0))
-                    aj = int(state.get("atom_j", 0))
-                    edit = _product_edit_from_prediction(action, ai, aj, value, axis_maps)
-                    used_action_pairs = _append_used_action_pair(item, action_token, ai, aj)
-                    used_action_atoms = _append_used_action_atom(item, action_token, ai)
-                    if bool(value_as_head_decode):
-                        new_prefix = (
-                            tuple(item["prefix_token"]),
-                            tuple(item["prefix_atom"]),
-                            tuple(item["prefix_is_atom"]),
-                            tuple(item.get("prefix_pair", tuple())),
-                            tuple(item.get("prefix_is_pair", tuple())),
-                        )
-                    else:
-                        new_prefix = _flat_append_prefix(
-                            item["prefix_token"],
-                            item["prefix_atom"],
-                            item["prefix_is_atom"],
-                            item.get("prefix_pair", tuple()),
-                            item.get("prefix_is_pair", tuple()),
-                            token_id=int(token_id),
-                        )
-                    candidates.append(
-                        {
-                            "score": base_score + lp,
-                            "prefix_token": new_prefix[0],
-                            "prefix_atom": new_prefix[1],
-                            "prefix_is_atom": new_prefix[2],
-                            "prefix_pair": new_prefix[3],
-                            "prefix_is_pair": new_prefix[4],
-                            "edits": [*item["edits"], edit],
-                            "used_action_pairs": used_action_pairs,
-                            "used_action_atoms": used_action_atoms,
-                            "state": {"expect": "action", "action_token": None, "atom_i": None},
-                            "stopped": False,
-                        }
-                    )
-        for item in beams:
-            if bool(item["stopped"]) and float(item["score"]) > -1.0e8:
-                candidates.append(item)
-        if not candidates:
-            break
-        beams = sorted(candidates, key=lambda entry: float(entry["score"]), reverse=True)[:beam]
-        if all(bool(item["stopped"]) for item in beams):
-            break
-
-    def _final_rank(item: dict[str, Any]) -> float:
-        score = float(item["score"])
-        alpha = float(length_norm_alpha)
-        if alpha == 0.0:
-            return score
-        edit_count = max(1, sum(1 for edit in item["edits"] if int(edit.action_type) != AR_ACTION_STOP))
-        return score / (float(edit_count) ** alpha)
-
-    final_beams = sorted(
-        [item for item in beams if float(item["score"]) > -1.0e8],
-        key=_final_rank,
-        reverse=True,
-    )
-    return [
-        {
-            "score": float(item["score"]),
-            "norm_score": float(_final_rank(item)),
-            "edits": list(item["edits"]),
-            "stopped": bool(item["stopped"]),
-        }
-        for item in final_beams
-    ]
-
-
-@torch.no_grad()
-def _decode_product_ar_one(
-    decoder: torch.nn.Module,
-    *,
-    pair: torch.Tensor,
-    atom: torch.Tensor,
-    atom_mask: torch.Tensor,
-    reactant_bond: torch.Tensor,
-    reactant_charge: torch.Tensor | None,
-    rc_logits: torch.Tensor | None = None,
-    axis_maps: list[int],
-    beam_size: int,
-    max_steps: int,
-    pair_topk: int,
-    atom_topk: int,
-    value_topk: int,
-    stop_logit_bias: float = 0.0,
-    min_edits_before_stop: int = 0,
-    allow_drop_action: bool = True,
-    rc_gating: bool = False,
-    rc_topk: int = 16,
-    rc_pair_mode: str = "both",
-    rc_include_reactant_neighbors: bool = False,
-    rc_bias_weight: float = 0.0,
-    rc_atom_bias_weight: float | None = None,
-    rc_pair_bias_weight: float | None = None,
-    rc_bias_score: str = "prob",
-    rc_pair_bias_mode: str = "mean",
-    rc_bias_normalize: bool = False,
-    pair_logit_fusion: str = "raw_sum",
-    pair_dynamic_z_weight: float = 1.0,
-    pair_static_z_weight: float = 1.0,
-    pointer_logit_fusion: str = "raw_sum",
-    pointer_dynamic_z_weight: float = 1.0,
-    pointer_static_z_weight: float = 1.0,
-    pointer_atom_prior_z_weight: float = 0.0,
-    no_repeat_action_pair: bool = False,
-    no_repeat_action_atom: bool = False,
-    joint_pair_actions: bool = False,
-    joint_pair_topk: int = 0,
-    joint_pair_logprob_weight: float = 1.0,
-    joint_pair_logit_bonus_weight: float = 0.0,
-    joint_pair_logit_bonus_clamp: float = 4.0,
-    joint_pair_targets: str = "bond",
-    joint_pair_keep_plain_action: bool = False,
-    length_norm_alpha: float = 0.0,
-) -> list[dict[str, Any]]:
-    if bool(getattr(decoder, "uses_flat_tokens", False)):
-        return _decode_product_ar_flat_one(
-            decoder,
-            pair=pair,
-            atom=atom,
-            atom_mask=atom_mask,
-            reactant_bond=reactant_bond,
-            rc_logits=rc_logits,
-            axis_maps=axis_maps,
-            beam_size=beam_size,
-            max_steps=max_steps,
-            pair_topk=pair_topk,
-            atom_topk=atom_topk,
-            value_topk=value_topk,
-            stop_logit_bias=float(stop_logit_bias),
-            min_edits_before_stop=int(min_edits_before_stop),
-            allow_drop_action=bool(allow_drop_action),
-            rc_gating=bool(rc_gating),
-            rc_topk=int(rc_topk),
-            rc_pair_mode=str(rc_pair_mode),
-            rc_include_reactant_neighbors=bool(rc_include_reactant_neighbors),
-            rc_bias_weight=float(rc_bias_weight),
-            rc_atom_bias_weight=rc_atom_bias_weight,
-            rc_pair_bias_weight=rc_pair_bias_weight,
-            rc_bias_score=str(rc_bias_score),
-            rc_pair_bias_mode=str(rc_pair_bias_mode),
-            rc_bias_normalize=bool(rc_bias_normalize),
-            pair_logit_fusion=str(pair_logit_fusion),
-            pair_dynamic_z_weight=float(pair_dynamic_z_weight),
-            pair_static_z_weight=float(pair_static_z_weight),
-            pointer_logit_fusion=str(pointer_logit_fusion),
-            pointer_dynamic_z_weight=float(pointer_dynamic_z_weight),
-            pointer_static_z_weight=float(pointer_static_z_weight),
-            pointer_atom_prior_z_weight=float(pointer_atom_prior_z_weight),
-            no_repeat_action_pair=bool(no_repeat_action_pair),
-            no_repeat_action_atom=bool(no_repeat_action_atom),
-            joint_pair_actions=bool(joint_pair_actions),
-            joint_pair_topk=int(joint_pair_topk),
-            joint_pair_logprob_weight=float(joint_pair_logprob_weight),
-            joint_pair_logit_bonus_weight=float(joint_pair_logit_bonus_weight),
-            joint_pair_logit_bonus_clamp=float(joint_pair_logit_bonus_clamp),
-            joint_pair_targets=str(joint_pair_targets),
-            joint_pair_keep_plain_action=bool(joint_pair_keep_plain_action),
-            length_norm_alpha=float(length_norm_alpha),
-        )
-    device = atom.device
-    n = int(atom.shape[1])
-    beam = max(1, int(beam_size))
-    current_bond = reactant_bond.to(device=device).long().clamp(0, int(decoder.num_bond_classes) - 1)
-    current_bond = torch.maximum(current_bond, current_bond.transpose(1, 2))
-    eye = torch.eye(n, device=device, dtype=torch.bool).view(1, n, n)
-    current_bond = current_bond.masked_fill(eye, 0).repeat(beam, 1, 1)
-    if reactant_charge is None:
-        current_charge = torch.zeros((beam, n), device=device, dtype=torch.long)
-    else:
-        current_charge = reactant_charge.to(device=device).long().clamp(
-            int(decoder.charge_min),
-            int(decoder.charge_max),
-        ).repeat(beam, 1)
-    current_chiral = torch.zeros((beam, n), device=device, dtype=torch.long)
-    current_stereo = torch.zeros((beam, n, n), device=device, dtype=torch.long)
-    current_explicit_h = torch.zeros((beam, n), device=device, dtype=torch.long)
-    current_present = atom_mask.to(device=device).long().clamp(0, 1).repeat(beam, 1)
-    pair_beam = pair.repeat(beam, 1, 1, 1)
-    atom_beam = atom.repeat(beam, 1, 1)
-    mask_beam = atom_mask.to(device=device).bool().repeat(beam, 1)
-    prev_action = torch.full((beam,), AR_ACTION_STOP, device=device, dtype=torch.long)
-    scores = torch.full((beam,), -1.0e9, device=device, dtype=torch.float32)
-    scores[0] = 0.0
-    histories: list[list[ProductEdit]] = [[] for _ in range(beam)]
-    stopped = [False for _ in range(beam)]
-
-    max_steps = max(1, min(int(max_steps), int(decoder.max_steps)))
-    for step in range(max_steps):
-        active_indices = [idx for idx in range(beam) if float(scores[idx].item()) > -1.0e8 and not stopped[idx]]
-        if not active_indices:
-            break
-        active = torch.as_tensor(active_indices, device=device, dtype=torch.long)
-        logits = decoder.step_logits(
-            pair_beam.index_select(0, active),
-            atom_beam.index_select(0, active),
-            mask_beam.index_select(0, active),
-            current_bond=current_bond.index_select(0, active),
-            current_charge=current_charge.index_select(0, active),
-            current_chiral=current_chiral.index_select(0, active),
-            current_stereo=current_stereo.index_select(0, active),
-            current_explicit_h=current_explicit_h.index_select(0, active),
-            current_atom_present=current_present.index_select(0, active),
-            step_index=torch.full((len(active_indices),), int(step), device=device, dtype=torch.long),
-            prev_action_type=prev_action.index_select(0, active),
-        )
-        candidates: list[tuple[float, int, int, int, int, int, ProductEdit, bool]] = []
-        for beam_row, parent in enumerate(active_indices):
-            base_score = float(scores[parent].item())
-            action_items = _topk_log_probs(
-                logits["action_type_logits"][beam_row],
-                int(getattr(decoder, "num_action_topk", 7)) if hasattr(decoder, "num_action_topk") else 7,
-                valid_min=-1.0e20,
-            )
-            pair_items = _topk_log_probs(logits["pair_select_logits"][beam_row], pair_topk)
-            atom_items = _topk_log_probs(logits["atom_select_logits"][beam_row], atom_topk)
-            for action_lp, action in action_items:
-                if action == AR_ACTION_STOP:
-                    edit = ProductEdit(AR_ACTION_STOP)
-                    candidates.append((base_score + action_lp, parent, action, 0, 0, 0, edit, True))
-                elif action in {AR_ACTION_BOND, AR_ACTION_STEREO}:
-                    value_logits_name = "bond_value_logits" if action == AR_ACTION_BOND else "stereo_value_logits"
-                    for pair_lp, flat_idx in pair_items:
-                        ai = int(flat_idx // n)
-                        aj = int(flat_idx % n)
-                        value_items = _topk_log_probs(
-                            logits[value_logits_name][beam_row, ai, aj],
-                            value_topk,
-                            valid_min=-1.0e20,
-                        )
-                        for value_lp, value in value_items:
-                            edit = _product_edit_from_prediction(action, ai, aj, value, axis_maps)
-                            candidates.append(
-                                (base_score + action_lp + pair_lp + value_lp, parent, action, ai, aj, value, edit, False)
-                            )
-                elif action in {AR_ACTION_CHARGE, AR_ACTION_CHIRAL, AR_ACTION_ATOM, AR_ACTION_EXPLICIT_H}:
-                    if action == AR_ACTION_CHARGE:
-                        value_logits_name = "charge_value_logits"
-                    elif action == AR_ACTION_CHIRAL:
-                        value_logits_name = "chiral_value_logits"
-                    elif action == AR_ACTION_EXPLICIT_H:
-                        value_logits_name = "explicit_h_value_logits"
-                    else:
-                        value_logits_name = "atom_value_logits"
-                    for atom_lp, ai in atom_items:
-                        value_items = _topk_log_probs(
-                            logits[value_logits_name][beam_row, ai],
-                            value_topk,
-                            valid_min=-1.0e20,
-                        )
-                        for value_lp, value in value_items:
-                            edit = _product_edit_from_prediction(action, ai, 0, value, axis_maps)
-                            candidates.append(
-                                (base_score + action_lp + atom_lp + value_lp, parent, action, ai, 0, value, edit, False)
-                            )
-        for idx, was_stopped in enumerate(stopped):
-            if was_stopped and float(scores[idx].item()) > -1.0e8:
-                candidates.append((float(scores[idx].item()), idx, AR_ACTION_STOP, 0, 0, 0, ProductEdit(AR_ACTION_STOP), True))
-        if not candidates:
-            break
-        candidates = sorted(candidates, key=lambda item: item[0], reverse=True)[:beam]
-        parent_index = torch.as_tensor([item[1] for item in candidates], device=device, dtype=torch.long)
-        action_tensor = torch.as_tensor([item[2] for item in candidates], device=device, dtype=torch.long)
-        atom_i_tensor = torch.as_tensor([item[3] for item in candidates], device=device, dtype=torch.long)
-        atom_j_tensor = torch.as_tensor([item[4] for item in candidates], device=device, dtype=torch.long)
-        value_tensor = torch.as_tensor([item[5] for item in candidates], device=device, dtype=torch.long)
-        current_bond = current_bond.index_select(0, parent_index)
-        current_charge = current_charge.index_select(0, parent_index)
-        current_chiral = current_chiral.index_select(0, parent_index)
-        current_stereo = current_stereo.index_select(0, parent_index)
-        current_explicit_h = current_explicit_h.index_select(0, parent_index)
-        current_present = current_present.index_select(0, parent_index)
-        (
-            current_bond,
-            current_charge,
-            current_chiral,
-            current_stereo,
-            current_explicit_h,
-            current_present,
-        ) = decoder._apply_teacher_state(
-            action_type=action_tensor,
-            atom_i=atom_i_tensor,
-            atom_j=atom_j_tensor,
-            value=value_tensor,
-            current_bond=current_bond,
-            current_charge=current_charge,
-            current_chiral=current_chiral,
-            current_stereo=current_stereo,
-            current_explicit_h=current_explicit_h,
-            current_atom_present=current_present,
-        )
-        new_histories: list[list[ProductEdit]] = []
-        new_stopped: list[bool] = []
-        for item in candidates:
-            parent = int(item[1])
-            edit = item[6]
-            is_stop = bool(item[7])
-            if stopped[parent]:
-                new_histories.append(list(histories[parent]))
-                new_stopped.append(True)
-            else:
-                new_histories.append([*histories[parent], edit])
-                new_stopped.append(is_stop)
-        histories = new_histories
-        stopped = new_stopped
-        scores = torch.as_tensor([item[0] for item in candidates], device=device, dtype=torch.float32)
-        prev_action = action_tensor
-        if all(stopped):
-            break
-    def _final_rank(idx: int) -> float:
-        score = float(scores[idx].item())
-        alpha = float(length_norm_alpha)
-        if alpha == 0.0:
-            return score
-        edit_count = max(1, sum(1 for edit in histories[idx] if int(edit.action_type) != AR_ACTION_STOP))
-        return score / (float(edit_count) ** alpha)
-
-    final_indices = sorted(
-        [idx for idx in range(len(histories)) if float(scores[idx].item()) > -1.0e8],
-        key=_final_rank,
-        reverse=True,
-    )
-    return [
-        {
-            "score": float(scores[idx].item()),
-            "norm_score": float(_final_rank(idx)),
-            "edits": histories[idx],
-            "stopped": bool(stopped[idx]),
-        }
-        for idx in final_indices
-    ]
-
-
-@torch.no_grad()
-def product_ar_decode_smiles_counts(
-    model: torch.nn.Module,
-    batch: dict[str, Any],
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-) -> torch.Tensor:
-    device = batch["D_R"].device
-    counts = torch.zeros((11,), device=device, dtype=torch.float64)
-    base = model.module if hasattr(model, "module") else model
-    if getattr(base, "product_ar_edit_decoder", None) is None:
-        return counts
-    decode_batch = _strip_product_ar_teacher(batch)
-    decode_source = str(product_cfg.get("decode_ts_guide_source", "predicted") or "predicted").lower()
-    if decode_source in {"same", "train", "training"}:
-        decode_source = str(product_cfg.get("ts_guide_source", "predicted") or "predicted").lower()
-    decode_oracle_prob = float(product_cfg.get("decode_ts_guide_oracle_prob", 0.0) or 0.0)
-    if decode_source in {"oracle", "target", "ground_truth", "mixed"}:
-        decode_source = "predicted"
-        decode_oracle_prob = 0.0
-    seed_out = base.forward_product_ar_edits(
-        decode_batch,
-        ts_guide_source=decode_source,
-        ts_guide_mode=str(product_cfg.get("decode_ts_guide_mode", product_cfg.get("ts_guide_mode", "static_pair_bias"))),
-        ts_guide_oracle_prob=decode_oracle_prob,
-    )
-    decoder = base.product_ar_edit_decoder
-    pair = seed_out["H_T"]
-    atom = seed_out["R_TS_final"]
-    atom_mask = seed_out["R_atom_mask"]
-    rc_logits = seed_out.get("product_rc_logits")
-    reactant_bond = batch.get("R_bond_type_matrix")
-    if reactant_bond is None:
-        reactant_bond = torch.zeros_like(batch["D_R"], dtype=torch.long)
-    reactant_charge = batch.get("formal_charge")
-    beam_size = int(product_cfg.get("decode_beam_size", product_cfg.get("beam_size", 5)) or 5)
-    topk = int(product_cfg.get("decode_topk", 5) or 5)
-    max_steps = int(
-        product_cfg.get(
-            "decode_max_steps",
-            product_cfg.get("product_ar_max_steps", model_cfg.get("product_ar_max_steps", getattr(decoder, "max_steps", 64))),
-        )
-        or getattr(decoder, "max_steps", 64)
-    )
-    pair_topk = int(product_cfg.get("decode_pair_topk", max(8, beam_size * 2)) or max(8, beam_size * 2))
-    atom_topk = int(product_cfg.get("decode_atom_topk", max(8, beam_size * 2)) or max(8, beam_size * 2))
-    value_topk = int(product_cfg.get("decode_value_topk", 3) or 3)
-    decode_length_norm_alpha = float(product_cfg.get("decode_length_norm_alpha", 0.0) or 0.0)
-    decode_rc_gating = bool(product_cfg.get("decode_rc_gating", product_cfg.get("reaction_center_gating", False)))
-    if decode_rc_gating and rc_logits is None:
-        raise RuntimeError("product.decode_rc_gating=true requires model.use_product_reaction_center_head=true")
-    decode_rc_topk = int(product_cfg.get("decode_rc_topk", product_cfg.get("reaction_center_topk", 16)) or 16)
-    decode_rc_pair_mode = str(product_cfg.get("decode_rc_pair_mode", "both") or "both")
-    decode_rc_include_reactant_neighbors = bool(product_cfg.get("decode_rc_include_reactant_neighbors", False))
-    allow_drop_action = bool(product_cfg.get("decode_allow_drop", product_cfg.get("include_atom_edits", True)))
-    decode_rc_bias_weight = float(product_cfg.get("decode_rc_bias_weight", product_cfg.get("product_ar_rc_bias_weight", 0.0)) or 0.0)
-    decode_rc_atom_bias_weight = float(
-        product_cfg.get(
-            "decode_rc_atom_bias_weight",
-            product_cfg.get(
-                "decode_rc_pointer_bias_weight",
-                product_cfg.get("product_ar_rc_atom_bias_weight", decode_rc_bias_weight),
-            ),
-        )
-        or 0.0
-    )
-    decode_rc_pair_bias_weight = float(
-        product_cfg.get(
-            "decode_rc_pair_bias_weight",
-            product_cfg.get("product_ar_rc_pair_bias_weight", decode_rc_bias_weight),
-        )
-        or 0.0
-    )
-    decode_rc_bias_score = str(product_cfg.get("decode_rc_bias_score", product_cfg.get("product_ar_rc_bias_score", "prob")) or "prob")
-    decode_rc_bias_normalize = bool(
-        product_cfg.get("decode_rc_bias_normalize", product_cfg.get("product_ar_rc_bias_normalize", False))
-    )
-    decode_rc_pair_bias_mode = str(
-        product_cfg.get("decode_rc_pair_bias_mode", product_cfg.get("product_ar_rc_pair_bias_mode", "mean")) or "mean"
-    )
-    decode_pair_logit_fusion = str(
-        product_cfg.get(
-            "decode_pair_logit_fusion",
-            product_cfg.get("product_ar_pair_logit_fusion", model_cfg.get("product_ar_pair_logit_fusion", "raw_sum")),
-        )
-        or "raw_sum"
-    )
-    decode_pair_dynamic_z_weight = float(
-        product_cfg.get(
-            "decode_pair_dynamic_z_weight",
-            product_cfg.get("product_ar_pair_dynamic_z_weight", model_cfg.get("product_ar_pair_dynamic_z_weight", 1.0)),
-        )
-        or 0.0
-    )
-    decode_pair_static_z_weight = float(
-        product_cfg.get(
-            "decode_pair_static_z_weight",
-            product_cfg.get("product_ar_pair_static_z_weight", model_cfg.get("product_ar_pair_static_z_weight", 1.0)),
-        )
-        or 0.0
-    )
-    decode_pointer_logit_fusion = str(
-        product_cfg.get(
-            "decode_pointer_logit_fusion",
-            product_cfg.get(
-                "product_ar_pointer_logit_fusion",
-                model_cfg.get("product_ar_pointer_logit_fusion", "raw_sum"),
-            ),
-        )
-        or "raw_sum"
-    )
-    decode_pointer_dynamic_z_weight = float(
-        product_cfg.get(
-            "decode_pointer_dynamic_z_weight",
-            product_cfg.get(
-                "product_ar_pointer_dynamic_z_weight",
-                model_cfg.get("product_ar_pointer_dynamic_z_weight", 1.0),
-            ),
-        )
-        or 0.0
-    )
-    decode_pointer_static_z_weight = float(
-        product_cfg.get(
-            "decode_pointer_static_z_weight",
-            product_cfg.get(
-                "product_ar_pointer_static_z_weight",
-                model_cfg.get("product_ar_pointer_static_z_weight", 1.0),
-            ),
-        )
-        or 0.0
-    )
-    decode_pointer_atom_prior_z_weight = float(
-        product_cfg.get(
-            "decode_pointer_atom_prior_z_weight",
-            product_cfg.get(
-                "product_ar_pointer_atom_prior_z_weight",
-                model_cfg.get("product_ar_pointer_atom_prior_z_weight", 0.0),
-            ),
-        )
-        or 0.0
-    )
-    decode_no_repeat_action_pair = bool(
-        product_cfg.get("decode_no_repeat_action_pair", product_cfg.get("product_ar_no_repeat_action_pair", False))
-    )
-    decode_no_repeat_action_atom = bool(
-        product_cfg.get("decode_no_repeat_action_atom", product_cfg.get("product_ar_no_repeat_action_atom", False))
-    )
-    component_selection = bool(
-        product_cfg.get("decode_component_selection", product_cfg.get("component_selection", False))
-    )
-    largest_component_baseline = bool(product_cfg.get("decode_largest_component_baseline", component_selection))
-    if component_selection and getattr(base, "product_component_selector", None) is None:
-        raise RuntimeError("product.decode_component_selection=true requires model.use_product_component_selector_head=true")
-    bsz = int(atom.shape[0])
-    for bidx in range(bsz):
-        reactants_mapped, products_mapped = _split_mapped_fields(batch, bidx)
-        if not reactants_mapped or not products_mapped:
-            continue
-        try:
-            gold = canonical_product_smiles_from_mapped(products_mapped, isomeric=True)
-        except Exception:
-            continue
-        axis_maps = _axis_to_atom_maps(batch, bidx, int(atom.shape[1]))
-        candidates = _decode_product_ar_one(
-            decoder,
-            pair=pair[bidx : bidx + 1],
-            atom=atom[bidx : bidx + 1],
-            atom_mask=atom_mask[bidx : bidx + 1],
-            reactant_bond=reactant_bond[bidx : bidx + 1],
-            reactant_charge=reactant_charge[bidx : bidx + 1] if torch.is_tensor(reactant_charge) else None,
-            rc_logits=rc_logits[bidx : bidx + 1] if torch.is_tensor(rc_logits) else None,
-            axis_maps=axis_maps,
-            beam_size=beam_size,
-            max_steps=max_steps,
-            pair_topk=pair_topk,
-            atom_topk=atom_topk,
-            value_topk=value_topk,
-            stop_logit_bias=float(product_cfg.get("decode_stop_logit_bias", 0.0) or 0.0),
-            min_edits_before_stop=int(product_cfg.get("decode_min_edits_before_stop", 0) or 0),
-            allow_drop_action=allow_drop_action,
-            rc_gating=decode_rc_gating,
-            rc_topk=decode_rc_topk,
-            rc_pair_mode=decode_rc_pair_mode,
-            rc_include_reactant_neighbors=decode_rc_include_reactant_neighbors,
-            rc_bias_weight=decode_rc_bias_weight,
-            rc_atom_bias_weight=decode_rc_atom_bias_weight,
-            rc_pair_bias_weight=decode_rc_pair_bias_weight,
-            rc_bias_score=decode_rc_bias_score,
-            rc_pair_bias_mode=decode_rc_pair_bias_mode,
-            rc_bias_normalize=decode_rc_bias_normalize,
-            pair_logit_fusion=decode_pair_logit_fusion,
-            pair_dynamic_z_weight=decode_pair_dynamic_z_weight,
-            pair_static_z_weight=decode_pair_static_z_weight,
-            pointer_logit_fusion=decode_pointer_logit_fusion,
-            pointer_dynamic_z_weight=decode_pointer_dynamic_z_weight,
-            pointer_static_z_weight=decode_pointer_static_z_weight,
-            pointer_atom_prior_z_weight=decode_pointer_atom_prior_z_weight,
-            no_repeat_action_pair=decode_no_repeat_action_pair,
-            no_repeat_action_atom=decode_no_repeat_action_atom,
-            joint_pair_actions=bool(product_cfg.get("decode_joint_pair_actions", False)),
-            joint_pair_topk=int(product_cfg.get("decode_joint_pair_topk", pair_topk) or pair_topk),
-            joint_pair_logprob_weight=float(product_cfg.get("decode_joint_pair_logprob_weight", 1.0) or 0.0),
-            joint_pair_logit_bonus_weight=float(product_cfg.get("decode_joint_pair_logit_bonus_weight", 0.0) or 0.0),
-            joint_pair_logit_bonus_clamp=float(product_cfg.get("decode_joint_pair_logit_bonus_clamp", 4.0) or 4.0),
-            joint_pair_targets=str(product_cfg.get("decode_joint_pair_targets", "bond") or "bond"),
-            joint_pair_keep_plain_action=bool(product_cfg.get("decode_joint_pair_keep_plain_action", False)),
-            length_norm_alpha=decode_length_norm_alpha,
-        )
-        if not candidates:
-            continue
-        counts[0] += 1.0
-        top1_len = 0
-        top1_stopped = False
-        decoded: list[str | None] = []
-        decoded_largest: list[str | None] = []
-        for cand in candidates[:topk]:
-            edits = cand["edits"]
-            if cand is candidates[0]:
-                top1_len = sum(1 for edit in edits if int(edit.action_type) != AR_ACTION_STOP)
-                top1_stopped = any(int(edit.action_type) == AR_ACTION_STOP for edit in edits)
-            keep_maps: set[int] | None = None
-            largest_keep_maps: set[int] | None = None
-            if component_selection or largest_component_baseline:
-                try:
-                    comp = _predicted_component_candidates(
-                        reactant_bond=reactant_bond[bidx : bidx + 1],
-                        atom_mask=atom_mask[bidx : bidx + 1],
-                        axis_maps=axis_maps,
-                        edits=edits,
-                    )
-                    if comp["keep_maps"]:
-                        largest_idx = max(0, min(int(comp["largest_idx"]), len(comp["keep_maps"]) - 1))
-                        largest_keep_maps = set(comp["keep_maps"][largest_idx])
-                        if component_selection:
-                            comp_logits = base.product_component_selector(
-                                atom[bidx : bidx + 1],
-                                comp["masks"].unsqueeze(0),
-                                comp["features"].unsqueeze(0),
-                                rc_logits=rc_logits[bidx : bidx + 1] if torch.is_tensor(rc_logits) else None,
-                            )
-                            comp_idx = int(comp_logits[0].argmax().item())
-                            comp_idx = max(0, min(comp_idx, len(comp["keep_maps"]) - 1))
-                            keep_maps = set(comp["keep_maps"][comp_idx])
-                            counts[10] += 1.0
-                except Exception:
-                    keep_maps = None
-                    largest_keep_maps = None
-            try:
-                if component_selection and keep_maps is None:
-                    raise RuntimeError("component selection produced no product component")
-                decoded.append(
-                    canonical_product_smiles_from_edits(
-                        reactants_mapped,
-                        edits,
-                        charge_min=int(model_cfg.get("product_charge_min", -4)),
-                        keep_atom_maps=keep_maps,
-                    )
-                )
-            except Exception:
-                decoded.append(None)
-            if largest_component_baseline:
-                try:
-                    decoded_largest.append(
-                        canonical_product_smiles_from_edits(
-                            reactants_mapped,
-                            edits,
-                            charge_min=int(model_cfg.get("product_charge_min", -4)),
-                            keep_atom_maps=largest_keep_maps,
-                        )
-                    )
-                except Exception:
-                    decoded_largest.append(None)
-        counts[4] += float(len(decoded))
-        valid = [smiles for smiles in decoded if smiles]
-        counts[3] += float(len(valid))
-        counts[5] += 1.0 if top1_stopped else 0.0
-        counts[6] += float(top1_len)
-        if decoded and decoded[0] == gold:
-            counts[1] += 1.0
-        if any(smiles == gold for smiles in decoded):
-            counts[2] += 1.0
-        if decoded_largest:
-            valid_largest = [smiles for smiles in decoded_largest if smiles]
-            counts[9] += float(len(valid_largest))
-            if decoded_largest[0] == gold:
-                counts[7] += 1.0
-            if any(smiles == gold for smiles in decoded_largest):
-                counts[8] += 1.0
-    return counts
-
-
-def make_train_loss_cfg(loss_cfg: dict[str, Any], train_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Use cheap train-time diagnostics while keeping the optimization loss intact.
-
-    Full Product edit-set/top-k diagnostics are still computed during eval. During
-    training they can dominate wall time for the direct edit proposer, so this
-    narrows only metric sweeps and optional detached diagnostics.
-    """
-
-    if not bool(train_cfg.get("fast_train_metrics", False)):
-        return loss_cfg
-    cfg = dict(loss_cfg)
-    if "fast_train_change_thresholds" in train_cfg:
-        cfg["change_thresholds"] = list(train_cfg.get("fast_train_change_thresholds") or [])
-    else:
-        cfg["change_thresholds"] = [0.70, 0.74, 0.78]
-    if "fast_train_topk_change_values" in train_cfg:
-        cfg["topk_change_values"] = list(train_cfg.get("fast_train_topk_change_values") or [])
-    else:
-        cfg["topk_change_values"] = [4, 8, 16]
-    if not bool(train_cfg.get("fast_train_optional_diagnostics", False)):
-        for key in (
-            "log_adaptive_count_sources",
-            "log_pool_coverage_metrics",
-            "log_typed_pool_coverage_metrics",
-            "log_product_editset_decode_metrics",
-            "log_product_editset_coverage_metrics",
-            "log_product_editset_topcount_metrics",
-            "log_product_editset_candidate_set_metrics",
-        ):
-            cfg[key] = False
-    fast_loss_overrides = {
-        "fast_train_lambda_product_editset_candidate_set_exact": "lambda_product_editset_candidate_set_exact",
-        "fast_train_product_editset_candidate_set_count_window": "product_editset_candidate_set_count_window",
-        "fast_train_product_editset_candidate_set_count_top_classes": "product_editset_candidate_set_count_top_classes",
-        "fast_train_product_editset_candidate_set_max_candidates": "product_editset_candidate_set_max_candidates",
-        "fast_train_product_editset_candidate_set_max_decoded_candidates": "product_editset_candidate_set_max_decoded_candidates",
-        "fast_train_product_editset_candidate_set_lane_combo_max_enumerate": "product_editset_candidate_set_lane_combo_max_enumerate",
-        "fast_train_product_editset_candidate_set_formed_lane_combo_width": "product_editset_candidate_set_formed_lane_combo_width",
-        "fast_train_product_editset_candidate_set_broken_lane_combo_width": "product_editset_candidate_set_broken_lane_combo_width",
-        "fast_train_product_editset_candidate_set_order_lane_combo_width": "product_editset_candidate_set_order_lane_combo_width",
-        "fast_train_product_editset_candidate_set_class_variant_max_extra": "product_editset_candidate_set_class_variant_max_extra",
-        "fast_train_product_editset_candidate_set_class_variant_combo_pool": "product_editset_candidate_set_class_variant_combo_pool",
-    }
-    for train_key, loss_key in fast_loss_overrides.items():
-        if train_key in train_cfg:
-            cfg[loss_key] = train_cfg[train_key]
-    if bool(train_cfg.get("skip_train_diagnostics", train_cfg.get("train_loss_only_metrics", False))):
-        cfg["skip_diagnostics"] = True
-    return cfg
-
-
-def sample_product_eval_timesteps(model: torch.nn.Module, batch_size: int, device: torch.device, *, seed: int) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    scheduler = base.scheduler
-    gen = torch.Generator(device=device)
-    gen.manual_seed(int(seed))
-    mode = str(getattr(scheduler, "timestep_sampling", "uniform") or "uniform").lower()
-    if mode in {"uniform", "randint"}:
-        return torch.randint(0, int(scheduler.num_timesteps), (batch_size,), device=device, dtype=torch.long, generator=gen)
-    if mode == "logit_normal_clean_biased":
-        z = torch.randn((batch_size,), device=device, generator=gen) * float(scheduler.logit_normal_std) + float(scheduler.logit_normal_mean)
-        u = 1.0 - torch.sigmoid(z)
-        t = torch.clamp((u * float(int(scheduler.num_timesteps) - 1)).round(), 0, int(scheduler.num_timesteps) - 1).long()
-        mix = float(getattr(scheduler, "uniform_mix_prob", 0.0) or 0.0)
-        if mix > 0.0:
-            uniform_t = torch.randint(0, int(scheduler.num_timesteps), (batch_size,), device=device, dtype=torch.long, generator=gen)
-            use_uniform = torch.rand((batch_size,), device=device, generator=gen) < mix
-            t = torch.where(use_uniform, uniform_t, t)
-        return t
-    return scheduler.sample_timesteps(batch_size, device)
-
-
-def product_reactant_bond_state(model: torch.nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    num_classes = int(base.product_bond_head.head[-1].out_features) - 1
-    if "R_bond_type_matrix" in batch:
-        return base._clean_bond_matrix(batch["R_bond_type_matrix"].to(device=batch["D_R"].device), num_classes=num_classes)
-    return torch.zeros_like(batch["P_bond_type_matrix"].to(device=batch["D_R"].device).long())
-
-
-def product_uses_delta_action(model: torch.nn.Module) -> bool:
-    base = model.module if hasattr(model, "module") else model
-    return str(getattr(base, "product_bond_diffusion_target", "product_bonds")) == "delta_action"
-
-
-def product_initial_bond_state(model: torch.nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    if product_uses_delta_action(model):
-        shape = tuple(batch["P_bond_type_matrix"].shape)
-        if str(getattr(base, "product_delta_state_mode", "discrete")) == "continuous":
-            state = torch.zeros(
-                (*shape, int(getattr(base, "product_delta_num_classes", 6)) - 1),
-                device=batch["D_R"].device,
-                dtype=batch["D_R"].dtype,
-            )
-            if "bond_valid_mask" in batch:
-                valid = batch["bond_valid_mask"].to(device=state.device).bool()
-                state = state.masked_fill(~valid.unsqueeze(-1), 0.0)
-            return state
-        return torch.zeros(shape, device=batch["D_R"].device, dtype=torch.long)
-    return product_reactant_bond_state(model, batch)
-
-
-def product_next_rollout_state(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    out: dict[str, torch.Tensor],
-) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    if product_uses_delta_action(model):
-        if "product_delta_logits" not in out:
-            raise RuntimeError("delta_action Product diffusion requires product_delta_logits for rollout")
-        delta_logits = out["product_delta_logits"]
-        if str(getattr(base, "product_delta_state_mode", "discrete")) == "continuous":
-            probs = torch.softmax(delta_logits.float(), dim=-1)[..., 1:].to(dtype=batch["D_R"].dtype)
-            probs = 0.5 * (probs + probs.transpose(1, 2))
-            n = probs.shape[1]
-            eye = torch.eye(n, device=probs.device, dtype=torch.bool).view(1, n, n, 1)
-            probs = probs.masked_fill(eye, 0.0)
-            if "bond_valid_mask" in batch:
-                valid = batch["bond_valid_mask"].to(device=probs.device).bool()
-                probs = probs.masked_fill(~valid.unsqueeze(-1), 0.0)
-            return probs.detach()
-        actions = delta_logits.argmax(dim=-1)
-        actions = base._clean_bond_matrix(actions, num_classes=int(getattr(base, "product_delta_num_classes", 6)) - 1)
-        if "bond_valid_mask" in batch:
-            valid = batch["bond_valid_mask"].to(device=actions.device).bool()
-            actions = actions.masked_fill(~valid, 0)
-        return actions.detach()
-    pred = out["product_bond_logits"].argmax(dim=-1)
-    return base._clean_bond_matrix(pred, num_classes=base.product_bond_head.head[-1].out_features - 1).detach()
-
-
-def product_state_as_product_matrix(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    state: torch.Tensor,
-) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    if not product_uses_delta_action(model):
-        return state.long()
-    if state.ndim == 4:
-        keep = torch.zeros((*state.shape[:-1], 1), device=state.device, dtype=state.dtype)
-        actions = torch.cat([keep, state], dim=-1).argmax(dim=-1).long()
-    else:
-        actions = state.long()
-    return base.apply_product_delta_actions(product_reactant_bond_state(model, batch), actions)
-
-
-def forward_product_reactant_start(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    *,
-    product_cfg: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    base = model.module if hasattr(model, "module") else model
-    base.scheduler.to(batch["D_R"].device)
-    t = torch.full(
-        (batch["D_R"].shape[0],),
-        int(base.scheduler.num_timesteps) - 1,
-        device=batch["D_R"].device,
-        dtype=torch.long,
-    )
-    return model(
-        batch,
-        task="product_bond_diffusion",
-        t=t,
-        product_bond_state=product_initial_bond_state(model, batch),
-        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-    )
-
-
-def add_reactant_start_training_loss(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    metrics: dict[str, torch.Tensor],
-    loss_cfg: dict[str, Any],
-    product_cfg: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    weight = float(loss_cfg.get("lambda_product_reactant_start", loss_cfg.get("lambda_rollout_bond", 0.0)) or 0.0)
-    if weight <= 0.0:
-        return metrics
-    rs_out = forward_product_reactant_start(model, batch, product_cfg=product_cfg)
-    rs_metrics = compute_product_bond_loss(rs_out, batch, loss_cfg)
-    rs_metrics = add_product_bond_diffusion_metrics(rs_metrics, rs_out, batch)
-    updated = dict(metrics)
-    updated["loss"] = metrics["loss"] + weight * rs_metrics["loss"]
-    updated["loss_reactant_start"] = rs_metrics["loss"].detach()
-    updated["reactant_start_aux_used"] = metrics["loss"].new_tensor(1.0)
-    if "change_F1" in rs_metrics:
-        updated["reactant_start_change_F1"] = rs_metrics["change_F1"].detach()
-    if "change_F1_threshold_best" in rs_metrics:
-        updated["reactant_start_change_F1_threshold_best"] = rs_metrics["change_F1_threshold_best"].detach()
-    if "matrix_exact_match_threshold_best" in rs_metrics:
-        updated["reactant_start_matrix_exact_match_threshold_best"] = rs_metrics["matrix_exact_match_threshold_best"].detach()
-    if "product_bond_keep_prob" in rs_metrics:
-        updated["reactant_start_keep_prob"] = rs_metrics["product_bond_keep_prob"].detach()
-    return updated
-
-
-def distributed_rank0_rand(device: torch.device) -> torch.Tensor:
-    value = torch.rand((), device=device)
-    if dist.is_available() and dist.is_initialized():
-        if dist.get_rank() != 0:
-            value = torch.empty((), device=device)
-        dist.broadcast(value, src=0)
-    return value
-
-
-def distributed_rank0_randint(low: int, high: int, device: torch.device) -> torch.Tensor:
-    value = torch.randint(int(low), int(high), (), device=device, dtype=torch.long)
-    if dist.is_available() and dist.is_initialized():
-        if dist.get_rank() != 0:
-            value = torch.empty((), device=device, dtype=torch.long)
-        dist.broadcast(value, src=0)
-    return value
-
-
-@torch.no_grad()
-def product_rollout_prefix_state(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    *,
-    product_cfg: dict[str, Any],
-    prefix_steps: int,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Generate a target-free Product bond state after a short no-grad rollout prefix."""
-    base = model.module if hasattr(model, "module") else model
-    device = batch["D_R"].device
-    module_modes = {module: bool(module.training) for module in base.modules()}
-    base.eval()
-    try:
-        base.scheduler.to(device)
-        max_t = int(base.scheduler.num_timesteps) - 1
-        steps = max(1, int(product_cfg.get("categorical_eval_steps", product_cfg.get("categorical_inference_steps", 8)) or 1))
-        values = np.linspace(max_t, 0, steps).round().astype(np.int64).tolist()
-        deduped: list[int] = []
-        for value in values:
-            ivalue = int(max(0, min(max_t, value)))
-            if not deduped or deduped[-1] != ivalue:
-                deduped.append(ivalue)
-        if not deduped or deduped[-1] != 0:
-            deduped.append(0)
-        max_prefix = max(0, len(deduped) - 1)
-        used_steps = int(max(0, min(int(prefix_steps), max_prefix)))
-        source = str(product_cfg.get("ts_guide_source", "predicted"))
-        mode = str(product_cfg.get("ts_guide_mode", "static_pair_bias"))
-        oracle_prob = float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0)
-        state = product_initial_bond_state(model, batch)
-        ts_pair_bias = None
-        ts_distance = None
-        if str(mode).lower() != "none":
-            feature_batch = base.reactant_feature_batch(batch)
-            memory = base.memory(feature_batch)
-            ts_pair_bias, ts_distance = base.product_ts_guidance_pair_bias(
-                batch,
-                memory,
-                source=source,
-                mode=mode,
-                oracle_prob=oracle_prob,
-            )
-        for t_value in deduped[:used_steps]:
-            t = torch.full((state.shape[0],), int(t_value), device=device, dtype=torch.long)
-            out = base.forward_product_bonds(
-                batch,
-                bond_state=state,
-                t=t,
-                ts_pair_bias=ts_pair_bias,
-                ts_guide_distance=ts_distance,
-                ts_guide_mode=mode,
-            )
-            state = product_next_rollout_state(model, batch, out)
-        next_t = int(deduped[used_steps])
-        t_next = torch.full((state.shape[0],), next_t, device=device, dtype=torch.long)
-        return state.detach(), t_next, used_steps
-    finally:
-        for module, mode in module_modes.items():
-            module.train(mode)
-
-
-def add_rollout_prefix_training_loss(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    metrics: dict[str, torch.Tensor],
-    loss_cfg: dict[str, Any],
-    product_cfg: dict[str, Any],
-) -> dict[str, torch.Tensor]:
-    weight = float(loss_cfg.get("lambda_product_rollout_prefix", loss_cfg.get("lambda_rollout_prefix_bond", 0.0)) or 0.0)
-    prob = float(product_cfg.get("train_rollout_prefix_prob", product_cfg.get("rollout_prefix_prob", 0.0)) or 0.0)
-    if weight <= 0.0 or prob <= 0.0:
-        return metrics
-    device = batch["D_R"].device
-    if bool(distributed_rank0_rand(device) >= prob):
-        updated = dict(metrics)
-        updated["rollout_prefix_used"] = metrics["loss"].new_tensor(0.0)
-        return updated
-    prefix_steps = int(product_cfg.get("train_rollout_prefix_steps", product_cfg.get("rollout_prefix_steps", 1)) or 1)
-    if bool(product_cfg.get("train_rollout_prefix_random_steps", product_cfg.get("rollout_prefix_random_steps", True))):
-        prefix_steps = int(distributed_rank0_randint(1, max(1, prefix_steps) + 1, device).item())
-    prefix_state, prefix_t, used_steps = product_rollout_prefix_state(
-        model,
-        batch,
-        product_cfg=product_cfg,
-        prefix_steps=prefix_steps,
-    )
-    rp_out = model(
-        batch,
-        task="product_bond_diffusion",
-        t=prefix_t,
-        product_bond_state=prefix_state,
-        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-    )
-    rp_metrics = compute_product_bond_loss(rp_out, batch, loss_cfg)
-    rp_metrics = add_product_bond_diffusion_metrics(rp_metrics, rp_out, batch)
-    updated = dict(metrics)
-    updated["loss"] = metrics["loss"] + weight * rp_metrics["loss"]
-    updated["loss_rollout_prefix"] = rp_metrics["loss"].detach()
-    updated["rollout_prefix_used"] = metrics["loss"].new_tensor(1.0)
-    updated["rollout_prefix_steps"] = metrics["loss"].new_tensor(float(used_steps))
-    prefix_product = product_state_as_product_matrix(model, batch, prefix_state)
-    target = batch["P_bond_type_matrix"].to(device=prefix_product.device, dtype=prefix_product.dtype)
-    valid = batch["bond_valid_mask"].to(device=prefix_product.device).bool()
-    offdiag = ~torch.eye(prefix_product.shape[1], device=prefix_product.device, dtype=torch.bool).unsqueeze(0)
-    state_mask = valid & offdiag
-    denom = state_mask.float().sum().clamp_min(1.0)
-    updated["rollout_prefix_state_acc"] = ((prefix_product == target) & state_mask).float().sum().detach() / denom
-    updated["rollout_prefix_state_changed_rate"] = ((prefix_product != target) & state_mask).float().sum().detach() / denom
-    if "change_F1" in rp_metrics:
-        updated["rollout_prefix_change_F1"] = rp_metrics["change_F1"].detach()
-    if "change_F1_threshold_best" in rp_metrics:
-        updated["rollout_prefix_change_F1_threshold_best"] = rp_metrics["change_F1_threshold_best"].detach()
-    if "matrix_exact_match_threshold_best" in rp_metrics:
-        updated["rollout_prefix_matrix_exact_match_threshold_best"] = rp_metrics["matrix_exact_match_threshold_best"].detach()
-    if "product_bond_keep_prob" in rp_metrics:
-        updated["rollout_prefix_keep_prob"] = rp_metrics["product_bond_keep_prob"].detach()
-    return updated
-
-
-def maybe_add_ts_aux_loss(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    metrics: dict[str, torch.Tensor],
-    loss_cfg: dict[str, Any],
-    *,
-    distance_scale: float,
-) -> dict[str, torch.Tensor]:
-    """Optionally add TS auxiliary loss for mixed-modality Product batches.
-
-    TS-missing samples are kept in the Product batch, but `compute_ts_training_losses`
-    masks them out via `batch["has_ts"]`. This keeps the all-SMILES Product path
-    from silently treating D_R placeholders as TS labels.
-    """
-    lambda_ts_aux = float(loss_cfg.get("lambda_ts_aux", 0.0) or 0.0)
-    if lambda_ts_aux <= 0.0:
-        return metrics
-    if "has_ts" in batch and not bool(batch["has_ts"].to(device=next(iter(metrics.values())).device).bool().any()):
-        zero = metrics["loss"] * 0.0
-        updated = dict(metrics)
-        updated["loss_product_bond_total"] = metrics["loss"].detach()
-        updated["loss_ts_aux"] = zero
-        updated["ts_aux_has_ts_rate"] = zero
-        return updated
-    ts_model = model.module if hasattr(model, "module") else model
-    ts_out = ts_model(batch, task="ts")
-    ts_losses = compute_ts_training_losses(
-        ts_out,
-        batch,
-        loss_cfg,
-        distance_scale=float(distance_scale),
-        rec_weight=float(loss_cfg.get("lambda_ts_rec", 1.0)),
-    )
-    updated = dict(metrics)
-    product_loss = metrics["loss"]
-    aux_loss = float(lambda_ts_aux) * ts_losses["loss"]
-    updated["loss"] = product_loss + aux_loss
-    updated["loss_product_bond_total"] = product_loss.detach()
-    updated["loss_ts_aux"] = aux_loss
-    if "has_ts" in batch:
-        updated["ts_aux_has_ts_rate"] = batch["has_ts"].to(device=product_loss.device, dtype=product_loss.dtype).mean()
-    else:
-        updated["ts_aux_has_ts_rate"] = product_loss.new_tensor(1.0)
-    for src_key, dst_key in (
-        ("loss_ts_rec", "ts_aux_loss_ts_rec"),
-        ("loss_delta", "ts_aux_loss_delta"),
-        ("loss_ts_ddpm", "ts_aux_loss_ts_ddpm"),
-        ("loss_lddt", "ts_aux_loss_lddt"),
-        ("model_minus_reactant_copy_rmse_A", "ts_aux_model_minus_reactant_copy_rmse_A"),
-    ):
-        if src_key in ts_losses:
-            updated[dst_key] = ts_losses[src_key].detach()
-    return updated
-
-
-@torch.no_grad()
-def sample_product_bond_logits(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    *,
-    product_cfg: dict[str, Any],
-    device: torch.device,
-    seed: int,
-) -> dict[str, torch.Tensor]:
-    base = model.module if hasattr(model, "module") else model
-    was_training = bool(base.training)
-    base.eval()
-    try:
-        base.scheduler.to(device)
-        max_t = int(base.scheduler.num_timesteps) - 1
-        steps = max(1, int(product_cfg.get("categorical_eval_steps", product_cfg.get("categorical_inference_steps", 8)) or 1))
-        source = str(product_cfg.get("ts_guide_source", "predicted"))
-        mode = str(product_cfg.get("ts_guide_mode", "static_pair_bias"))
-        oracle_prob = float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0)
-        gen = torch.Generator(device=device)
-        gen.manual_seed(int(seed))
-        state = product_initial_bond_state(base, batch)
-        ts_pair_bias = None
-        ts_distance = None
-        if str(mode).lower() != "none":
-            feature_batch = base.reactant_feature_batch(batch)
-            memory = base.memory(feature_batch)
-            ts_pair_bias, ts_distance = base.product_ts_guidance_pair_bias(
-                batch,
-                memory,
-                source=source,
-                mode=mode,
-                oracle_prob=oracle_prob,
-            )
-        values = np.linspace(max_t, 0, steps).round().astype(np.int64).tolist()
-        deduped: list[int] = []
-        for value in values:
-            ivalue = int(max(0, min(max_t, value)))
-            if not deduped or deduped[-1] != ivalue:
-                deduped.append(ivalue)
-        if not deduped or deduped[-1] != 0:
-            deduped.append(0)
-        out: dict[str, torch.Tensor] | None = None
-        for t_value in deduped:
-            t = torch.full((state.shape[0],), int(t_value), device=device, dtype=torch.long)
-            out = base.forward_product_bonds(
-                batch,
-                bond_state=state,
-                t=t,
-                ts_pair_bias=ts_pair_bias,
-                ts_guide_distance=ts_distance,
-                ts_guide_mode=mode,
-            )
-            state = product_next_rollout_state(base, batch, out)
-        assert out is not None
-        out["product_bond_state"] = state
-        if product_uses_delta_action(base):
-            num_classes = int(base.product_bond_head.head[-1].out_features)
-            target = base._clean_bond_matrix(
-                batch["P_bond_type_matrix"].to(device=device),
-                num_classes=num_classes - 1,
-            )
-            reactant = product_reactant_bond_state(base, batch)
-            out["product_delta_target"] = base.product_delta_action_target(reactant, target)
-        return out
-    finally:
-        if was_training:
-            base.train()
-
-
-@torch.no_grad()
-def sample_product_distances(
-    model: torch.nn.Module,
-    batch: dict[str, torch.Tensor],
-    *,
-    device: torch.device,
-    ddim_steps: int,
-    seed: int,
-    clip_min: float,
-    clip_max: float,
-    teacher_force_bonds: bool = False,
-) -> torch.Tensor:
-    base = model.module if hasattr(model, "module") else model
-    base.eval()
-    base.scheduler.to(device)
-    feature_batch = base.reactant_feature_batch(batch)
-    memory = base.memory(feature_batch)
-    atom_mask = memory["R_atom_mask"]
-    pair_mask = atom_mask[:, :, None].bool() & atom_mask[:, None, :].bool()
-    shape = tuple(batch["D_P"].shape)
-    gen = torch.Generator(device=device)
-    gen.manual_seed(int(seed))
-    xt = sample_symmetric_noise(shape, device=device, dtype=batch["D_P"].dtype, generator=gen)
-    xt = symmetrize_zero_diagonal(xt) * pair_mask.to(xt.dtype)
-    bond_logits = None
-    if getattr(base, "product_bond_head", None) is not None and not bool(teacher_force_bonds):
-        bond_logits = base.forward_product_bonds(batch)["product_bond_logits"].detach()
-    max_t = int(base.scheduler.num_timesteps) - 1
-    step_values = np.linspace(max_t, 0, int(ddim_steps)).round().astype(np.int64).tolist()
-    deduped: list[int] = []
-    for value in step_values:
-        ivalue = int(max(0, min(max_t, value)))
-        if not deduped or deduped[-1] != ivalue:
-            deduped.append(ivalue)
-    if not deduped or deduped[-1] != 0:
-        deduped.append(0)
-    pred_x0 = xt
-    pred_distance = xt
-    for idx, t_value in enumerate(deduped):
-        t = torch.full((shape[0],), int(t_value), device=device, dtype=torch.long)
-        out = base.denoise_product_state(
-            batch,
-            memory=memory,
-            p_t=xt,
-            t=t,
-            product_bond_logits=bond_logits,
-            teacher_force_bonds=bool(teacher_force_bonds),
-        )
-        pred_x0 = symmetrize_zero_diagonal(out["product_diffusion_x0_hat"]) * pair_mask.to(xt.dtype)
-        pred_distance = out["D_hat_P"].clamp(float(clip_min), float(clip_max))
-        pred_distance = symmetrize_zero_diagonal(pred_distance) * pair_mask.to(pred_distance.dtype)
-        if idx == len(deduped) - 1:
-            break
-        prev_t = deduped[idx + 1]
-        ab_prev = base.scheduler.alpha_bar(torch.full((shape[0],), prev_t, device=device, dtype=torch.long)).to(dtype=xt.dtype)
-        view = (shape[0],) + (1,) * (xt.ndim - 1)
-        xt = ab_prev.sqrt().view(view) * pred_x0 + (1.0 - ab_prev).sqrt().view(view) * out["eps_hat_P"]
-        xt = symmetrize_zero_diagonal(xt) * pair_mask.to(xt.dtype)
-    return pred_distance
-
-
-@torch.no_grad()
-def evaluate(
-    model: torch.nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    loss_cfg: dict[str, Any],
-    *,
-    distributed: bool,
-    task: str = "bond",
-    product_cfg: dict[str, Any] | None = None,
-    seed: int = 17,
-    eval_mode: str = "rollout",
-    max_examples: int = 0,
-    max_batches: int = 0,
-    feature_dims: dict[str, int] | None = None,
-) -> dict[str, float]:
-    was_training = model.training
-    model.eval()
-    product_cfg = product_cfg or {}
-    sums = torch.zeros((len(BOND_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
-    seen = 0
-    per_rank_example_limit = 0
-    if max_examples and max_examples > 0:
-        world = dist.get_world_size() if distributed and dist.is_initialized() else 1
-        per_rank_example_limit = max(1, int(math.ceil(float(max_examples) / float(max(world, 1)))))
-    for batch_idx, raw_batch in enumerate(loader):
-        if max_batches and max_batches > 0 and batch_idx >= max_batches:
-            break
-        if per_rank_example_limit and seen >= per_rank_example_limit:
-            break
-        batch = to_device(raw_batch, device)
-        if feature_dims is not None:
-            batch = pad_batch_feature_dims(batch, feature_dims)
-        if task == "categorical_bond_diffusion":
-            mode = str(eval_mode or "rollout").lower()
-            if mode in {"rollout", "sample", "deploy"}:
-                out = sample_product_bond_logits(
-                    model,
-                    batch,
-                    product_cfg=product_cfg,
-                    device=device,
-                    seed=int(seed) + seen,
-                )
-            elif mode in {"teacher_forced", "teacher", "tf"}:
-                base = model.module if hasattr(model, "module") else model
-                base.scheduler.to(device)
-                t = sample_product_eval_timesteps(model, batch["D_R"].shape[0], device, seed=int(seed) + seen)
-                gen = torch.Generator(device=device)
-                gen.manual_seed(int(seed) + seen + 7919)
-                bond_state, _keep = base.q_sample_product_bonds(batch, t, generator=gen)
-                out = model(
-                    batch,
-                    task="product_bond_diffusion",
-                    t=t,
-                    product_bond_state=bond_state,
-                    product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                    product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                    product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                )
-            elif mode in {"reactant_start", "reactant", "br"}:
-                out = forward_product_reactant_start(model, batch, product_cfg=product_cfg)
-            else:
-                raise ValueError(f"unsupported Product bond eval_mode: {eval_mode}")
-        else:
-            direct_bond_state = None
-            direct_state_mode = str(product_cfg.get("direct_bond_state", "reactant") or "reactant").lower()
-            if direct_state_mode in {"reactant", "r", "b_r", "br"}:
-                direct_bond_state = product_reactant_bond_state(model, batch)
-            elif direct_state_mode not in {"none", "off", "false"}:
-                raise ValueError(f"unsupported product.direct_bond_state: {direct_state_mode}")
-            out = model(
-                batch,
-                task="product_bonds",
-                product_bond_state=direct_bond_state,
-                product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-            )
-        metrics = compute_product_bond_loss(out, batch, loss_cfg)
-        metrics = add_product_bond_diffusion_metrics(metrics, out, batch)
-        metrics = maybe_add_ts_aux_loss(
-            model,
-            batch,
-            metrics,
-            loss_cfg,
-            distance_scale=float(loss_cfg.get("distance_scale", 10.0) or 10.0),
-        )
-        bsz = float(batch["R_atom_mask"].shape[0])
-        seen += int(bsz)
-        for idx, key in enumerate(BOND_METRIC_KEYS):
-            if key in metrics:
-                value = metrics[key].detach().double()
-                sums[idx] += value if key in BOND_RAW_SUM_KEYS else value * bsz
-        sums[-1] += bsz
-    if distributed:
-        dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-    denom = sums[-1].clamp_min(1.0)
-    out_metrics = {
-        key: (sums[idx].item() if key in BOND_RAW_SUM_KEYS else (sums[idx] / denom).item())
-        for idx, key in enumerate(BOND_METRIC_KEYS)
-    }
-    if {"change_tp", "change_fp", "change_fn"}.issubset(out_metrics):
-        tp_g = float(out_metrics["change_tp"])
-        fp_g = float(out_metrics["change_fp"])
-        fn_g = float(out_metrics["change_fn"])
-        precision_g = tp_g / max(tp_g + fp_g, 1.0)
-        recall_g = tp_g / max(tp_g + fn_g, 1.0)
-        out_metrics["change_global_precision"] = precision_g
-        out_metrics["change_global_recall"] = recall_g
-        out_metrics["change_global_F1"] = (
-            2.0 * precision_g * recall_g / max(precision_g + recall_g, 1.0e-12)
-        )
-    out_metrics["examples"] = denom.item()
-    if was_training:
-        model.train()
-    return out_metrics
+def make_train_loss_cfg(loss_cfg, train_cfg):
+    return dict(loss_cfg)
 
 
 def _canonicalize_generated_smiles(smiles: str) -> str | None:
@@ -7851,46 +3522,6 @@ def _decode_product_smiles_batch_from_memory(
 
 
 @torch.no_grad()
-def _decode_product_smiles_one(
-    base: ZymProModel,
-    atom_memory: torch.Tensor,
-    atom_mask: torch.Tensor,
-    pair_memory: torch.Tensor,
-    product_cfg: dict[str, Any],
-    source_token_ids: torch.Tensor | None = None,
-    source_valid_mask: torch.Tensor | None = None,
-    source_token_atom_mask: torch.Tensor | None = None,
-) -> tuple[list[str], int, float]:
-    decoder = getattr(base, "product_smiles_decoder", None)
-    if decoder is None:
-        raise RuntimeError("Product SMILES decoder is not enabled")
-    source_ids_2d = source_token_ids.unsqueeze(0) if isinstance(source_token_ids, torch.Tensor) and source_token_ids.ndim == 1 else source_token_ids
-    source_mask_2d = (
-        source_valid_mask.unsqueeze(0)
-        if isinstance(source_valid_mask, torch.Tensor) and source_valid_mask.ndim == 1
-        else source_valid_mask
-    )
-    source_atom_mask_3d = (
-        source_token_atom_mask.unsqueeze(0)
-        if isinstance(source_token_atom_mask, torch.Tensor) and source_token_atom_mask.ndim == 2
-        else source_token_atom_mask
-    )
-    prepare_kwargs: dict[str, Any] = {
-        "pair_memory": pair_memory.unsqueeze(0),
-        "source_token_ids": source_ids_2d,
-        "source_valid_mask": source_mask_2d,
-    }
-    if source_atom_mask_3d is not None:
-        prepare_kwargs["source_token_atom_mask"] = source_atom_mask_3d
-    decode_memory = decoder.prepare_decode_memory(
-        atom_memory.unsqueeze(0),
-        atom_mask.unsqueeze(0),
-        **prepare_kwargs,
-    )
-    return _decode_product_smiles_batch_from_memory(decoder, decode_memory, atom_memory.device, product_cfg)[0]
-
-
-@torch.no_grad()
 def product_smiles_decode_counts(
     model: torch.nn.Module,
     batch: dict[str, Any],
@@ -7995,261 +3626,6 @@ def product_smiles_decode_counts(
     return counts
 
 
-def _product_set_value_classes_for_action(action: int, model_cfg: dict[str, Any]) -> int:
-    if int(action) == AR_ACTION_BOND:
-        return int(model_cfg.get("product_bond_num_classes", 5))
-    if int(action) == AR_ACTION_CHARGE:
-        return int(model_cfg.get("product_charge_max", 4)) - int(model_cfg.get("product_charge_min", -4)) + 1
-    if int(action) == AR_ACTION_CHIRAL:
-        return int(model_cfg.get("product_ar_num_chiral_classes", 4))
-    if int(action) == AR_ACTION_STEREO:
-        return int(model_cfg.get("product_ar_num_stereo_classes", 6))
-    if int(action) == AR_ACTION_ATOM:
-        return 2
-    if int(action) == AR_ACTION_EXPLICIT_H:
-        return int(model_cfg.get("product_ar_num_explicit_h_classes", 8))
-    return 1
-
-
-@torch.no_grad()
-def _decode_product_set_one(
-    out: dict[str, torch.Tensor],
-    batch: dict[str, Any],
-    bidx: int,
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-) -> list[dict[str, Any]]:
-    action_logits = out["product_set_action_logits"][bidx]
-    atom_logits = out["product_set_atom_logits"][bidx]
-    pair_logits = out["product_set_pair_logits"][bidx]
-    value_logits = out["product_set_value_logits"][bidx]
-    atom_mask = out["R_atom_mask"][bidx].bool()
-    n_atoms = int(atom_logits.shape[-1])
-    axis_maps = _axis_to_atom_maps(batch, bidx, n_atoms)
-    rc_logits = out.get("product_rc_logits")
-    center_mask = atom_mask.clone()
-    if bool(product_cfg.get("decode_rc_gating", product_cfg.get("reaction_center_gating", False))):
-        if rc_logits is None:
-            raise RuntimeError("product.decode_rc_gating=true requires model.use_product_reaction_center_head=true")
-        k = max(1, int(product_cfg.get("decode_rc_topk", product_cfg.get("reaction_center_topk", 16)) or 16))
-        scores = rc_logits[bidx].float().masked_fill(~atom_mask, -1.0e9)
-        top_idx = torch.topk(scores, k=min(k, int(atom_mask.sum().item()))).indices
-        center_mask = torch.zeros_like(atom_mask)
-        center_mask[top_idx] = True
-    pair_mask = center_mask.unsqueeze(0) & center_mask.unsqueeze(1)
-    pair_mask = pair_mask & (~torch.eye(n_atoms, device=pair_mask.device, dtype=torch.bool))
-    atom_logp_all = _product_set_masked_log_probs(atom_logits, center_mask.unsqueeze(0).expand(atom_logits.shape[0], -1))
-    pair_logp_all = _product_set_masked_log_probs(
-        pair_logits.reshape(pair_logits.shape[0], -1),
-        pair_mask.reshape(1, -1).expand(pair_logits.shape[0], -1),
-    )
-    action_logp = F.log_softmax(action_logits.float(), dim=-1)
-    value_logp = F.log_softmax(value_logits.float(), dim=-1)
-    slot_edits: list[tuple[int, float, ProductEdit]] = []
-    for slot_idx in range(int(action_logits.shape[0])):
-        nonempty_logp = action_logp[slot_idx, 1:]
-        action_offset = int(nonempty_logp.argmax(dim=-1).item()) + 1
-        action_score = float(nonempty_logp[action_offset - 1].item())
-        if not math.isfinite(action_score):
-            continue
-        value_classes = max(1, min(_product_set_value_classes_for_action(action_offset, model_cfg), int(value_logits.shape[-1])))
-        value_slice = value_logp[slot_idx, :value_classes]
-        value = int(value_slice.argmax(dim=-1).item())
-        value_score = float(value_slice[value].item())
-        if action_offset in {AR_ACTION_BOND, AR_ACTION_STEREO}:
-            pair_flat = int(pair_logp_all[slot_idx].argmax(dim=-1).item())
-            atom_i, atom_j = divmod(pair_flat, n_atoms)
-            loc_score = float(pair_logp_all[slot_idx, pair_flat].item())
-        else:
-            atom_i = int(atom_logp_all[slot_idx].argmax(dim=-1).item())
-            atom_j = 0
-            loc_score = float(atom_logp_all[slot_idx, atom_i].item())
-        if not (math.isfinite(loc_score) and math.isfinite(value_score)):
-            continue
-        edit = _product_edit_from_prediction(action_offset, atom_i, atom_j, value, axis_maps)
-        slot_edits.append((slot_idx, action_score + loc_score + 0.25 * value_score, edit))
-    slot_edits.sort(key=lambda item: item[1], reverse=True)
-    max_edits = max(1, int(product_cfg.get("decode_max_edits", product_cfg.get("product_set_num_slots", len(slot_edits))) or len(slot_edits)))
-    slot_edits = slot_edits[:max_edits]
-    if not slot_edits:
-        return [{"score": 0.0, "edits": [ProductEdit(AR_ACTION_STOP)]}]
-    topk = max(1, int(product_cfg.get("decode_topk", 5) or 5))
-    action_prob = F.softmax(action_logits.float(), dim=-1)
-    argmax_nonempty = int((action_logits.argmax(dim=-1) != AR_ACTION_STOP).sum().item())
-    expected_nonempty = int(round(float((1.0 - action_prob[:, AR_ACTION_STOP]).sum().item())))
-    count_mode = str(product_cfg.get("decode_count_mode", "expected") or "expected").lower()
-    if count_mode == "argmax":
-        pred_nonempty = argmax_nonempty
-    elif count_mode == "max":
-        pred_nonempty = max(argmax_nonempty, expected_nonempty)
-    else:
-        pred_nonempty = expected_nonempty
-    count_candidates = []
-    count_window = max(0, int(product_cfg.get("decode_count_window", product_cfg.get("product_set_decode_count_window", 2)) or 0))
-    if pred_nonempty > 0:
-        center = min(pred_nonempty, len(slot_edits))
-        count_candidates.append(center)
-        for delta in range(1, count_window + 1):
-            if center - delta >= 1:
-                count_candidates.append(center - delta)
-            if center + delta <= len(slot_edits):
-                count_candidates.append(center + delta)
-    for count in range(1, min(len(slot_edits), topk) + 1):
-        count_candidates.append(count)
-    unique_counts = []
-    for count in count_candidates:
-        if count not in unique_counts:
-            unique_counts.append(count)
-    candidates: list[dict[str, Any]] = []
-    for count in unique_counts[:topk]:
-        selected = slot_edits[:count]
-        selected_slots = {slot_idx for slot_idx, _score, _edit in selected}
-        edits = [edit for _slot_idx, _score, edit in selected]
-        selected_score = sum(score for _slot_idx, score, _edit in selected)
-        noedit_score = sum(
-            float(action_logp[slot_idx, AR_ACTION_STOP].item())
-            for slot_idx in range(int(action_logits.shape[0]))
-            if slot_idx not in selected_slots
-        )
-        score = float(selected_score + noedit_score)
-        candidates.append({"score": score, "edits": edits})
-    return candidates[:topk]
-
-
-@torch.no_grad()
-def product_set_decode_smiles_counts(
-    model: torch.nn.Module,
-    batch: dict[str, Any],
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-) -> torch.Tensor:
-    device = batch["D_R"].device
-    counts = torch.zeros((6,), device=device, dtype=torch.float64)
-    base = model.module if hasattr(model, "module") else model
-    decode_batch = _strip_product_ar_teacher(batch)
-    out = base.forward_product_set_edits(
-        decode_batch,
-        ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-        ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-        ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-    )
-    bsz = int(out["R_TS_final"].shape[0])
-    topk = max(1, int(product_cfg.get("decode_topk", 5) or 5))
-    for bidx in range(bsz):
-        reactants_mapped, products_mapped = _split_mapped_fields(batch, bidx)
-        if not reactants_mapped or not products_mapped:
-            continue
-        try:
-            gold = canonical_product_smiles_from_mapped(products_mapped, isomeric=True)
-        except Exception:
-            continue
-        candidates = _decode_product_set_one(out, batch, bidx, product_cfg, model_cfg)
-        if not candidates:
-            continue
-        decoded: list[str | None] = []
-        for cand in candidates[:topk]:
-            try:
-                decoded.append(
-                    canonical_product_smiles_from_edits(
-                        reactants_mapped,
-                        cand["edits"],
-                        charge_min=int(model_cfg.get("product_charge_min", -4)),
-                    )
-                )
-            except Exception:
-                decoded.append(None)
-        counts[0] += 1.0
-        counts[3] += float(sum(1 for smiles in decoded if smiles))
-        counts[4] += float(len(decoded))
-        counts[5] += float(len(candidates[0]["edits"])) if candidates else 0.0
-        if decoded and decoded[0] == gold:
-            counts[1] += 1.0
-        if any(smiles == gold for smiles in decoded):
-            counts[2] += 1.0
-    return counts
-
-
-@torch.no_grad()
-def evaluate_set_edits(
-    model: torch.nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    loss_cfg: dict[str, Any],
-    *,
-    distributed: bool,
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-    max_examples: int = 0,
-    max_batches: int = 0,
-    feature_dims: dict[str, int] | None = None,
-) -> dict[str, float]:
-    was_training = model.training
-    model.eval()
-    sums = torch.zeros((len(BOND_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
-    decode_counts = torch.zeros((6,), device=device, dtype=torch.float64)
-    raw_counts = torch.zeros((2,), device=device, dtype=torch.float64)
-    seen_metric_keys: set[str] = set()
-    seen = 0
-    per_rank_example_limit = 0
-    if max_examples and max_examples > 0:
-        world = dist.get_world_size() if distributed and dist.is_initialized() else 1
-        per_rank_example_limit = max(1, int(math.ceil(float(max_examples) / float(max(world, 1)))))
-    for batch_idx, raw_batch in enumerate(loader):
-        if max_batches and max_batches > 0 and batch_idx >= max_batches:
-            break
-        if per_rank_example_limit and seen >= per_rank_example_limit:
-            break
-        batch = to_device(raw_batch, device)
-        if feature_dims is not None:
-            batch = pad_batch_feature_dims(batch, feature_dims)
-        batch = ensure_product_ar_batch_labels(batch, product_cfg, model_cfg)
-        batch = add_product_component_batch_labels(batch, product_cfg)
-        out = model(
-            batch,
-            task="product_set_edits",
-            product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-            product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-            product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-        )
-        metrics = compute_product_set_edit_loss(out, batch, loss_cfg)
-        if bool(product_cfg.get("decode_eval", True)):
-            decode_counts += product_set_decode_smiles_counts(model, batch, product_cfg, model_cfg)
-        bsz = float(batch["R_atom_mask"].shape[0])
-        seen += int(bsz)
-        for idx, key in enumerate(BOND_METRIC_KEYS):
-            if key in metrics:
-                metric_value = metrics[key].detach().double()
-                if metric_value.numel() != 1:
-                    raise RuntimeError(
-                        f"product set metric {key!r} must be scalar, got shape {tuple(metric_value.shape)}"
-                    )
-                sums[idx] += metric_value.reshape(()) * bsz
-                seen_metric_keys.add(key)
-        sums[-1] += bsz
-    if distributed:
-        dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-        dist.all_reduce(decode_counts, op=dist.ReduceOp.SUM)
-    denom = sums[-1].clamp_min(1.0)
-    out_metrics = {
-        key: (sums[idx] / denom).item()
-        for idx, key in enumerate(BOND_METRIC_KEYS)
-        if key in seen_metric_keys
-    }
-    out_metrics["examples"] = denom.item()
-    decode_examples = float(decode_counts[0].item())
-    if decode_examples > 0.0:
-        candidate_count = max(float(decode_counts[4].item()), 1.0)
-        out_metrics["product_set_smiles_top1_exact"] = float(decode_counts[1].item()) / decode_examples
-        out_metrics["product_set_smiles_top5_exact"] = float(decode_counts[2].item()) / decode_examples
-        out_metrics["product_set_smiles_valid_rate"] = float(decode_counts[3].item()) / candidate_count
-        out_metrics["product_set_decode_candidate_mean"] = float(decode_counts[4].item()) / decode_examples
-        out_metrics["product_set_decode_edit_mean"] = float(decode_counts[5].item()) / decode_examples
-        out_metrics["product_set_decode_examples"] = decode_examples
-    if was_training:
-        model.train()
-    return out_metrics
-
-
 @torch.no_grad()
 def evaluate_smiles(
     model: torch.nn.Module,
@@ -8267,7 +3643,7 @@ def evaluate_smiles(
 ) -> dict[str, float]:
     was_training = model.training
     model.eval()
-    sums = torch.zeros((len(BOND_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
+    sums = torch.zeros((len(PRODUCT_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
     decode_counts = torch.zeros((8,), device=device, dtype=torch.float64)
     raw_counts = torch.zeros((2,), device=device, dtype=torch.float64)
     decode_max_len_counts = torch.zeros((2,), device=device, dtype=torch.float64)
@@ -8296,7 +3672,6 @@ def evaluate_smiles(
     def _run_decode_for_batch(batch: dict[str, Any], metrics: dict[str, torch.Tensor]) -> None:
         nonlocal decode_seen
         nonlocal decode_counts
-        nonlocal decode_max_len_counts
         decode_product_cfg = product_cfg
         early_decode_active = False
         early_decode_skip = False
@@ -8337,12 +3712,12 @@ def evaluate_smiles(
             decode_limit = early_decode_limit if decode_limit <= 0 else min(decode_limit, early_decode_limit)
         decode_batch = batch
         if early_decode_active and early_decode_skip:
-            decode_batch = None
+            decode_batch = batch
         elif decode_limit > 0:
             per_rank_decode_limit = max(1, int(math.ceil(float(decode_limit) / float(max(world, 1)))))
             remaining_decode = per_rank_decode_limit - decode_seen
             if remaining_decode <= 0:
-                decode_batch = None
+                decode_batch = batch
             elif remaining_decode < int(batch["R_atom_mask"].shape[0]):
                 decode_batch = _slice_product_smiles_decode_batch_rows(batch, remaining_decode)
         if decode_batch is not None:
@@ -8373,7 +3748,7 @@ def evaluate_smiles(
         if feature_dims is not None:
             batch = pad_batch_feature_dims(batch, feature_dims)
         batch = ensure_product_smiles_batch_labels(batch, product_cfg, model_cfg)
-        batch = ensure_product_smiles_candidate_scorer_batch(batch, loss_cfg)
+        batch = batch
         out = model(
             batch,
             task="product_smiles",
@@ -8393,7 +3768,7 @@ def evaluate_smiles(
         raw_counts[0] += _raw_unimol2_available_fraction(batch) * bsz
         raw_counts[1] += bsz
         seen += int(bsz)
-        for idx, key in enumerate(BOND_METRIC_KEYS):
+        for idx, key in enumerate(PRODUCT_METRIC_KEYS):
             if key in metrics:
                 sums[idx] += metrics[key].detach().double() * bsz
                 seen_metric_keys.add(key)
@@ -8405,7 +3780,7 @@ def evaluate_smiles(
     denom = sums[-1].clamp_min(1.0)
     out_metrics = {
         key: (sums[idx] / denom).item()
-        for idx, key in enumerate(BOND_METRIC_KEYS)
+        for idx, key in enumerate(PRODUCT_METRIC_KEYS)
         if key in seen_metric_keys
     }
     out_metrics["examples"] = denom.item()
@@ -8477,7 +3852,7 @@ def evaluate_smiles(
                 if feature_dims is not None:
                     batch = pad_batch_feature_dims(batch, feature_dims)
                 batch = ensure_product_smiles_batch_labels(batch, product_cfg, model_cfg)
-                batch = ensure_product_smiles_candidate_scorer_batch(batch, loss_cfg)
+                batch = batch
                 _run_decode_for_batch(batch, {})
                 second_seen += int(batch["R_atom_mask"].shape[0])
         else:
@@ -8512,189 +3887,9 @@ def evaluate_smiles(
     return out_metrics
 
 
-@torch.no_grad()
-def evaluate_ar(
-    model: torch.nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    loss_cfg: dict[str, Any],
-    *,
-    distributed: bool,
-    product_cfg: dict[str, Any],
-    model_cfg: dict[str, Any],
-    max_examples: int = 0,
-    max_batches: int = 0,
-    feature_dims: dict[str, int] | None = None,
-) -> dict[str, float]:
-    was_training = model.training
-    model.eval()
-    sums = torch.zeros((len(BOND_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
-    decode_counts = torch.zeros((11,), device=device, dtype=torch.float64)
-    seen_metric_keys: set[str] = set()
-    seen = 0
-    per_rank_example_limit = 0
-    if max_examples and max_examples > 0:
-        world = dist.get_world_size() if distributed and dist.is_initialized() else 1
-        per_rank_example_limit = max(1, int(math.ceil(float(max_examples) / float(max(world, 1)))))
-    for batch_idx, raw_batch in enumerate(loader):
-        if max_batches and max_batches > 0 and batch_idx >= max_batches:
-            break
-        if per_rank_example_limit and seen >= per_rank_example_limit:
-            break
-        batch = to_device(raw_batch, device)
-        if feature_dims is not None:
-            batch = pad_batch_feature_dims(batch, feature_dims)
-        batch = ensure_product_ar_batch_labels(batch, product_cfg, model_cfg)
-        batch = add_product_component_batch_labels(batch, product_cfg)
-        out = model(
-            batch,
-            task="product_ar_edits",
-            product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-            product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-            product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-        )
-        metrics = compute_product_ar_edit_loss(out, batch, loss_cfg)
-        if "product_ar_teacher_steps_used" in out:
-            metrics["product_ar_teacher_steps_used"] = out["product_ar_teacher_steps_used"]
-        if "product_ar_flat_teacher_steps_used" in out:
-            metrics["product_ar_flat_teacher_steps_used"] = out["product_ar_flat_teacher_steps_used"]
-        if bool(product_cfg.get("decode_eval", product_cfg.get("ar_decode_eval", False))):
-            decode_counts += product_ar_decode_smiles_counts(model, batch, product_cfg, model_cfg)
-        bsz = float(batch["R_atom_mask"].shape[0])
-        seen += int(bsz)
-        for idx, key in enumerate(BOND_METRIC_KEYS):
-            if key in metrics:
-                sums[idx] += metrics[key].detach().double() * bsz
-                seen_metric_keys.add(key)
-        sums[-1] += bsz
-    if distributed:
-        dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-        dist.all_reduce(decode_counts, op=dist.ReduceOp.SUM)
-    denom = sums[-1].clamp_min(1.0)
-    out_metrics = {
-        key: (sums[idx] / denom).item()
-        for idx, key in enumerate(BOND_METRIC_KEYS)
-        if key in seen_metric_keys
-    }
-    out_metrics["examples"] = denom.item()
-    decode_examples = float(decode_counts[0].item())
-    if decode_examples > 0.0:
-        candidate_count = max(float(decode_counts[4].item()), 1.0)
-        out_metrics["product_ar_smiles_top1_exact"] = float(decode_counts[1].item()) / decode_examples
-        out_metrics["product_ar_smiles_top5_exact"] = float(decode_counts[2].item()) / decode_examples
-        out_metrics["product_ar_smiles_valid_rate"] = float(decode_counts[3].item()) / candidate_count
-        out_metrics["product_ar_decode_stop_rate"] = float(decode_counts[5].item()) / decode_examples
-        out_metrics["product_ar_decode_len_mean"] = float(decode_counts[6].item()) / decode_examples
-        out_metrics["product_ar_decode_candidate_mean"] = float(decode_counts[4].item()) / decode_examples
-        out_metrics["product_ar_largest_component_top1_exact"] = float(decode_counts[7].item()) / decode_examples
-        out_metrics["product_ar_largest_component_top5_exact"] = float(decode_counts[8].item()) / decode_examples
-        out_metrics["product_ar_largest_component_valid_rate"] = float(decode_counts[9].item()) / candidate_count
-        out_metrics["product_ar_component_decode_used_rate"] = float(decode_counts[10].item()) / candidate_count
-        out_metrics["product_ar_decode_examples"] = decode_examples
-    if was_training:
-        model.train()
-    return out_metrics
-
-
-@torch.no_grad()
-def evaluate_geometry(
-    model: torch.nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    loss_cfg: dict[str, Any],
-    *,
-    distributed: bool,
-    distance_scale: float,
-    teacher_force_bonds: bool = False,
-    infer_ddim_steps: int = 0,
-    infer_seed: int = 20260530,
-    infer_max_examples: int = 0,
-    max_product_distance_A: float = 80.0,
-    feature_dims: dict[str, int] | None = None,
-) -> dict[str, float]:
-    was_training = model.training
-    model.eval()
-    sums = torch.zeros((len(PRODUCT_GEOMETRY_METRIC_KEYS) + 1,), device=device, dtype=torch.float64)
-    base = model.module if hasattr(model, "module") else model
-    infer_rmse: list[float] = []
-    infer_copy_rmse: list[float] = []
-    seen_for_infer = 0
-    for raw_batch in loader:
-        batch = to_device(raw_batch, device)
-        if feature_dims is not None:
-            batch = pad_batch_feature_dims(batch, feature_dims)
-        bond_logits = None
-        if getattr(base, "product_bond_head", None) is not None and not bool(teacher_force_bonds):
-            bond_out = base.forward_product_bonds(batch)
-            bond_logits = bond_out["product_bond_logits"].detach()
-        out = model(
-            batch,
-            task="product_geometry",
-            product_bond_logits=bond_logits,
-            teacher_force_bonds=bool(teacher_force_bonds),
-        )
-        if bond_logits is not None:
-            out["product_bond_logits"] = bond_logits
-        metrics = compute_product_geometry_loss(out, batch, loss_cfg, distance_scale=float(distance_scale))
-        bsz = float(batch["R_atom_mask"].shape[0])
-        for idx, key in enumerate(PRODUCT_GEOMETRY_METRIC_KEYS):
-            if key in metrics:
-                sums[idx] += metrics[key].detach().double() * bsz
-        sums[-1] += bsz
-        if int(infer_ddim_steps) > 0 and (int(infer_max_examples) <= 0 or seen_for_infer < int(infer_max_examples)):
-            pred = sample_product_distances(
-                model,
-                batch,
-                device=device,
-                ddim_steps=int(infer_ddim_steps),
-                seed=int(infer_seed) + int(seen_for_infer) * 1009,
-                clip_min=0.0,
-                clip_max=float(max_product_distance_A) / float(distance_scale),
-                teacher_force_bonds=bool(teacher_force_bonds),
-            )
-            target = batch["D_P"].to(device=pred.device, dtype=pred.dtype)
-            reactant = batch["D_R"].to(device=pred.device, dtype=pred.dtype)
-            atom_mask = batch["R_atom_mask"].to(device=pred.device).bool()
-            pair_mask = make_offdiag_mask(atom_mask)
-            per_item = ((pred - target).pow(2) * pair_mask.to(dtype=pred.dtype)).flatten(1).sum(dim=1)
-            copy_item = ((reactant - target).pow(2) * pair_mask.to(dtype=pred.dtype)).flatten(1).sum(dim=1)
-            denom = pair_mask.to(dtype=pred.dtype).flatten(1).sum(dim=1).clamp_min(1.0)
-            values = (per_item / denom).clamp_min(0.0).sqrt() * float(distance_scale)
-            copy_values = (copy_item / denom).clamp_min(0.0).sqrt() * float(distance_scale)
-            for value, copy_value in zip(values.detach().cpu().tolist(), copy_values.detach().cpu().tolist(), strict=False):
-                if int(infer_max_examples) > 0 and seen_for_infer >= int(infer_max_examples):
-                    break
-                infer_rmse.append(float(value))
-                infer_copy_rmse.append(float(copy_value))
-                seen_for_infer += 1
-    if distributed:
-        dist.all_reduce(sums, op=dist.ReduceOp.SUM)
-        gathered_rmse: list[list[float]] = [list() for _ in range(dist.get_world_size())]
-        gathered_copy: list[list[float]] = [list() for _ in range(dist.get_world_size())]
-        dist.all_gather_object(gathered_rmse, infer_rmse)
-        dist.all_gather_object(gathered_copy, infer_copy_rmse)
-        infer_rmse = [float(v) for part in gathered_rmse for v in part]
-        infer_copy_rmse = [float(v) for part in gathered_copy for v in part]
-    denom = sums[-1].clamp_min(1.0)
-    out_metrics = {key: (sums[idx] / denom).item() for idx, key in enumerate(PRODUCT_GEOMETRY_METRIC_KEYS)}
-    out_metrics["examples"] = denom.item()
-    if infer_rmse:
-        arr = np.asarray(infer_rmse, dtype=np.float64)
-        copy_arr = np.asarray(infer_copy_rmse, dtype=np.float64)
-        out_metrics["infer_product_dist_rmse_A_median"] = float(np.median(arr))
-        out_metrics["infer_product_dist_rmse_A_mean"] = float(arr.mean())
-        out_metrics["infer_product_reactant_copy_rmse_A_median"] = float(np.median(copy_arr))
-        out_metrics["infer_product_model_minus_reactant_copy_A_median"] = float(np.median(arr) - np.median(copy_arr))
-        out_metrics["infer_examples"] = float(arr.size)
-    if was_training:
-        model.train()
-    return out_metrics
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train or evaluate ZymPro product generation.")
     parser.add_argument("--config", type=Path, default=Path("configs/product.yaml"))
-    parser.add_argument("--overfit-batch", "--overfit_batch", action="store_true")
     parser.add_argument("--num-batches", "--num_batches", type=int, default=0)
     parser.add_argument("--max-steps", "--max_steps", type=int, default=None)
     parser.add_argument("--device", default="cuda")
@@ -8716,11 +3911,6 @@ def main() -> int:
         action="store_true",
         help="Load the configured/resumed checkpoint, run the standard validation pass, and exit without training.",
     )
-    parser.add_argument(
-        "--precompute-ar-label-cache",
-        action="store_true",
-        help="Build the configured Product AR mapped-label cache, then exit before model training.",
-    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -8734,17 +3924,7 @@ def main() -> int:
         train_cfg["log_every"] = int(args.log_every)
     if args.skip_final_eval:
         train_cfg["skip_final_eval"] = True
-    task = str(train_cfg.get("task", "bond")).lower()
-    if task in {"categorical", "categorical_bond", "bond_diffusion", "product_bond_diffusion"}:
-        task = "categorical_bond_diffusion"
-    if task in {"ar", "product_ar", "product_ar_edits", "typed_ar_edits"}:
-        task = "ar_edits"
-    if task in {"smiles", "product_smiles", "smiles_ar", "product_smiles_ar"}:
-        task = "smiles_ar"
-    if task in {"set", "product_set", "set_edits", "product_set_edits", "edit_set_slots", "product_edit_set"}:
-        task = "set_edits"
-    if task not in {"bond", "geometry", "categorical_bond_diffusion", "ar_edits", "smiles_ar", "set_edits"}:
-        raise ValueError(f"unsupported product train task: {task}")
+    task = "smiles_ar"
     product_cfg = dict(cfg.get("product", {}) or {})
     data_cfg = dict(cfg["data"])
     extra_train_specs = (
@@ -8761,474 +3941,430 @@ def main() -> int:
     mixed_train_epoch_size = data_cfg.pop("mixed_train_epoch_size", train_cfg.get("mixed_train_epoch_size", None))
     mixed_train_full_epoch = bool(data_cfg.pop("mixed_train_full_epoch", train_cfg.get("mixed_train_full_epoch", False)))
     data_cfg["include_product_bonds"] = True
-    if task == "geometry":
-        data_cfg["include_product_distance"] = True
-    max_product_distance_A = float(data_cfg.pop("max_product_distance_A", data_cfg.get("max_ts_distance", 80.0)))
+    float(data_cfg.pop("max_product_distance_A", data_cfg.get("max_ts_distance", 80.0)))
     model_cfg = dict(cfg.get("model", {}))
     model_cfg["use_product_bond_head"] = bool(
         model_cfg.get("use_product_bond_head", False) or task in {"bond", "categorical_bond_diffusion", "geometry"}
     )
-    if task == "ar_edits":
-        model_cfg["use_product_ar_edit_decoder"] = True
-        model_cfg.setdefault("use_product_bond_head", False)
-        model_cfg["product_ar_max_steps"] = int(
-            product_cfg.get("product_ar_max_steps", model_cfg.get("product_ar_max_steps", product_cfg.get("ar_max_steps", 64)))
-            or 64
+    model_cfg["use_product_smiles_decoder"] = True
+    model_cfg.setdefault("use_product_bond_head", False)
+    model_cfg["product_smiles_max_len"] = _product_smiles_max_len(product_cfg, model_cfg)
+    model_cfg["product_smiles_tokenizer"] = _product_smiles_tokenizer(product_cfg, model_cfg)
+    _configure_product_smiles_vocab(product_cfg, model_cfg)
+    model_cfg["product_smiles_memory_mode"] = _product_smiles_memory_mode(product_cfg, model_cfg)
+    use_token_encoder = bool(
+        product_cfg.get(
+            "smiles_token_encoder",
+            product_cfg.get("token_encoder", model_cfg.get("use_product_smiles_token_encoder", False)),
         )
-        model_cfg["product_ar_value_as_head"] = bool(
-            product_cfg.get("product_ar_value_as_head", model_cfg.get("product_ar_value_as_head", False))
+    )
+    model_cfg["use_product_smiles_token_encoder"] = use_token_encoder
+    if use_token_encoder:
+        model_cfg["product_smiles_memory_mode"] = "atom_only"
+    model_cfg["product_smiles_source_num_layers"] = int(
+        product_cfg.get(
+            "smiles_source_num_layers",
+            model_cfg.get("product_smiles_source_num_layers", 2),
         )
-    if task == "smiles_ar":
-        model_cfg["use_product_smiles_decoder"] = True
-        model_cfg.setdefault("use_product_bond_head", False)
-        model_cfg["product_smiles_max_len"] = _product_smiles_max_len(product_cfg, model_cfg)
-        model_cfg["product_smiles_tokenizer"] = _product_smiles_tokenizer(product_cfg, model_cfg)
-        _configure_product_smiles_vocab(product_cfg, model_cfg)
-        model_cfg["product_smiles_memory_mode"] = _product_smiles_memory_mode(product_cfg, model_cfg)
-        use_token_encoder = bool(
+        or 0
+    )
+    if use_token_encoder:
+        model_cfg["product_smiles_source_num_layers"] = 0
+    model_cfg["product_smiles_source_copy_logit_bias"] = float(
+        product_cfg.get(
+            "smiles_source_copy_logit_bias",
+            model_cfg.get("product_smiles_source_copy_logit_bias", 0.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_copy_mode"] = str(
+        product_cfg.get(
+            "smiles_source_copy_mode",
+            model_cfg.get("product_smiles_source_copy_mode", "none"),
+        )
+        or "none"
+    )
+    if use_token_encoder:
+        model_cfg["product_smiles_source_copy_mode"] = "none"
+    model_cfg["product_smiles_token_encoder_num_layers"] = int(
+        product_cfg.get(
+            "smiles_token_encoder_num_layers",
+            model_cfg.get(
+                "product_smiles_token_encoder_num_layers",
+                product_cfg.get("smiles_source_num_layers", 3),
+            ),
+        )
+        or 0
+    )
+    model_cfg["product_smiles_token_encoder_num_heads"] = int(
+        product_cfg.get(
+            "smiles_token_encoder_num_heads",
+            model_cfg.get("product_smiles_token_encoder_num_heads", model_cfg.get("product_smiles_num_heads", 8)),
+        )
+        or 1
+    )
+    model_cfg["product_smiles_token_encoder_dropout"] = float(
+        product_cfg.get(
+            "smiles_token_encoder_dropout",
+            model_cfg.get("product_smiles_token_encoder_dropout", model_cfg.get("product_smiles_dropout", 0.05)),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_encoder_hidden_mult"] = float(
+        product_cfg.get(
+            "smiles_token_encoder_hidden_mult",
+            model_cfg.get("product_smiles_token_encoder_hidden_mult", model_cfg.get("product_smiles_hidden_mult", 4.0)),
+        )
+        or 1.0
+    )
+    model_cfg["product_smiles_token_encoder_atom_init"] = bool(
+        product_cfg.get(
+            "smiles_token_encoder_atom_init",
+            model_cfg.get("product_smiles_token_encoder_atom_init", False),
+        )
+    )
+    model_cfg["product_smiles_token_encoder_atom_gate_init"] = float(
+        product_cfg.get(
+            "smiles_token_encoder_atom_gate_init",
+            model_cfg.get("product_smiles_token_encoder_atom_gate_init", 0.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_encoder_atom_scale"] = float(
+        product_cfg.get(
+            "smiles_token_encoder_atom_scale",
+            model_cfg.get("product_smiles_token_encoder_atom_scale", 1.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_ts_pair_bias"] = bool(
+        product_cfg.get(
+            "smiles_token_ts_pair_bias",
+            model_cfg.get("product_smiles_token_ts_pair_bias", use_token_encoder),
+        )
+    )
+    model_cfg["product_smiles_token_ts_bias_gate_init"] = float(
+        product_cfg.get(
+            "smiles_token_ts_bias_gate_init",
+            model_cfg.get("product_smiles_token_ts_bias_gate_init", 0.5),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_ts_bias_scale"] = float(
+        product_cfg.get(
+            "smiles_token_ts_bias_scale",
+            model_cfg.get("product_smiles_token_ts_bias_scale", product_cfg.get("ts_guide_bias_scale", 1.0)),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_ts_bias_max"] = float(
+        product_cfg.get(
+            "smiles_token_ts_bias_max",
+            model_cfg.get("product_smiles_token_ts_bias_max", 4.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_token_enzyme_tokens"] = bool(
+        product_cfg.get(
+            "smiles_token_encoder_enzyme_tokens",
             product_cfg.get(
-                "smiles_token_encoder",
-                product_cfg.get("token_encoder", model_cfg.get("use_product_smiles_token_encoder", False)),
-            )
+                "smiles_token_enzyme_tokens",
+                model_cfg.get("product_smiles_token_enzyme_tokens", False),
+            ),
         )
-        model_cfg["use_product_smiles_token_encoder"] = use_token_encoder
-        if use_token_encoder:
-            model_cfg["product_smiles_memory_mode"] = "atom_only"
-        model_cfg["product_smiles_source_num_layers"] = int(
-            product_cfg.get(
-                "smiles_source_num_layers",
-                model_cfg.get("product_smiles_source_num_layers", 2),
-            )
-            or 0
+    )
+    model_cfg["product_smiles_token_enzyme_gate_init"] = float(
+        product_cfg.get(
+            "smiles_token_enzyme_gate_init",
+            model_cfg.get("product_smiles_token_enzyme_gate_init", 0.2),
         )
-        if use_token_encoder:
-            model_cfg["product_smiles_source_num_layers"] = 0
-        model_cfg["product_smiles_source_copy_logit_bias"] = float(
-            product_cfg.get(
-                "smiles_source_copy_logit_bias",
-                model_cfg.get("product_smiles_source_copy_logit_bias", 0.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_smiles_token_enzyme_scale"] = float(
+        product_cfg.get(
+            "smiles_token_enzyme_scale",
+            model_cfg.get("product_smiles_token_enzyme_scale", 1.0),
         )
-        model_cfg["product_smiles_source_copy_mode"] = str(
-            product_cfg.get(
-                "smiles_source_copy_mode",
-                model_cfg.get("product_smiles_source_copy_mode", "none"),
-            )
-            or "none"
+        or 0.0
+    )
+    model_cfg["product_smiles_token_enzyme_pair_bias"] = bool(
+        product_cfg.get(
+            "smiles_token_enzyme_pair_bias",
+            model_cfg.get("product_smiles_token_enzyme_pair_bias", False),
         )
-        if use_token_encoder:
-            model_cfg["product_smiles_source_copy_mode"] = "none"
-        model_cfg["product_smiles_token_encoder_num_layers"] = int(
-            product_cfg.get(
-                "smiles_token_encoder_num_layers",
-                model_cfg.get(
-                    "product_smiles_token_encoder_num_layers",
-                    product_cfg.get("smiles_source_num_layers", 3),
-                ),
-            )
-            or 0
+    )
+    model_cfg["product_smiles_token_enzyme_pair_bias_gate_init"] = float(
+        product_cfg.get(
+            "smiles_token_enzyme_pair_bias_gate_init",
+            model_cfg.get("product_smiles_token_enzyme_pair_bias_gate_init", 0.2),
         )
-        model_cfg["product_smiles_token_encoder_num_heads"] = int(
-            product_cfg.get(
-                "smiles_token_encoder_num_heads",
-                model_cfg.get("product_smiles_token_encoder_num_heads", model_cfg.get("product_smiles_num_heads", 8)),
-            )
-            or 1
+        or 0.0
+    )
+    model_cfg["product_smiles_token_enzyme_pair_bias_scale"] = float(
+        product_cfg.get(
+            "smiles_token_enzyme_pair_bias_scale",
+            model_cfg.get("product_smiles_token_enzyme_pair_bias_scale", 0.2),
         )
-        model_cfg["product_smiles_token_encoder_dropout"] = float(
-            product_cfg.get(
-                "smiles_token_encoder_dropout",
-                model_cfg.get("product_smiles_token_encoder_dropout", model_cfg.get("product_smiles_dropout", 0.05)),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_smiles_token_enzyme_pair_bias_max"] = float(
+        product_cfg.get(
+            "smiles_token_enzyme_pair_bias_max",
+            model_cfg.get("product_smiles_token_enzyme_pair_bias_max", 4.0),
         )
-        model_cfg["product_smiles_token_encoder_hidden_mult"] = float(
-            product_cfg.get(
-                "smiles_token_encoder_hidden_mult",
-                model_cfg.get("product_smiles_token_encoder_hidden_mult", model_cfg.get("product_smiles_hidden_mult", 4.0)),
-            )
-            or 1.0
+        or 0.0
+    )
+    model_cfg["product_smiles_token_ee_pair_bias"] = bool(
+        product_cfg.get(
+            "smiles_token_ee_pair_bias",
+            model_cfg.get("product_smiles_token_ee_pair_bias", False),
         )
-        model_cfg["product_smiles_token_encoder_atom_init"] = bool(
-            product_cfg.get(
-                "smiles_token_encoder_atom_init",
-                model_cfg.get("product_smiles_token_encoder_atom_init", False),
-            )
+    )
+    model_cfg["product_smiles_source_copy_gate_init"] = float(
+        product_cfg.get(
+            "smiles_source_copy_gate_init",
+            model_cfg.get("product_smiles_source_copy_gate_init", 0.0),
         )
-        model_cfg["product_smiles_token_encoder_atom_gate_init"] = float(
-            product_cfg.get(
-                "smiles_token_encoder_atom_gate_init",
-                model_cfg.get("product_smiles_token_encoder_atom_gate_init", 0.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_smiles_source_copy_gate_cap_start"] = float(
+        product_cfg.get(
+            "smiles_source_copy_gate_cap_start",
+            model_cfg.get("product_smiles_source_copy_gate_cap_start", 1.0),
         )
-        model_cfg["product_smiles_token_encoder_atom_scale"] = float(
-            product_cfg.get(
-                "smiles_token_encoder_atom_scale",
-                model_cfg.get("product_smiles_token_encoder_atom_scale", 1.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_smiles_source_copy_gate_cap_end"] = float(
+        product_cfg.get(
+            "smiles_source_copy_gate_cap_end",
+            model_cfg.get("product_smiles_source_copy_gate_cap_end", 1.0),
         )
-        model_cfg["product_smiles_token_ts_pair_bias"] = bool(
-            product_cfg.get(
-                "smiles_token_ts_pair_bias",
-                model_cfg.get("product_smiles_token_ts_pair_bias", use_token_encoder),
-            )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_copy_gate_cap_warmup_steps"] = int(
+        product_cfg.get(
+            "smiles_source_copy_gate_cap_warmup_steps",
+            model_cfg.get("product_smiles_source_copy_gate_cap_warmup_steps", 0),
         )
-        model_cfg["product_smiles_token_ts_bias_gate_init"] = float(
-            product_cfg.get(
-                "smiles_token_ts_bias_gate_init",
-                model_cfg.get("product_smiles_token_ts_bias_gate_init", 0.5),
-            )
-            or 0.0
+        or 0
+    )
+    model_cfg["product_smiles_source_copy_step_offset"] = int(
+        product_cfg.get(
+            "smiles_source_copy_step_offset",
+            model_cfg.get("product_smiles_source_copy_step_offset", 0),
         )
-        model_cfg["product_smiles_token_ts_bias_scale"] = float(
-            product_cfg.get(
-                "smiles_token_ts_bias_scale",
-                model_cfg.get("product_smiles_token_ts_bias_scale", product_cfg.get("ts_guide_bias_scale", 1.0)),
-            )
-            or 0.0
+        or 0
+    )
+    model_cfg["product_smiles_atom_memory_scale"] = float(
+        product_cfg.get(
+            "smiles_atom_memory_scale",
+            model_cfg.get("product_smiles_atom_memory_scale", 1.0),
         )
-        model_cfg["product_smiles_token_ts_bias_max"] = float(
-            product_cfg.get(
-                "smiles_token_ts_bias_max",
-                model_cfg.get("product_smiles_token_ts_bias_max", 4.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_smiles_pair_memory_scale"] = float(
+        product_cfg.get(
+            "smiles_pair_memory_scale",
+            model_cfg.get("product_smiles_pair_memory_scale", 1.0),
         )
-        model_cfg["product_smiles_token_enzyme_tokens"] = bool(
+        or 0.0
+    )
+    model_cfg["product_smiles_atom_memory_unmask_start_step"] = int(
+        product_cfg.get(
+            "smiles_atom_memory_unmask_start_step",
+            model_cfg.get("product_smiles_atom_memory_unmask_start_step", 0),
+        )
+        or 0
+    )
+    model_cfg["product_smiles_atom_memory_unmask_warmup_steps"] = int(
+        product_cfg.get(
+            "smiles_atom_memory_unmask_warmup_steps",
+            model_cfg.get("product_smiles_atom_memory_unmask_warmup_steps", 0),
+        )
+        or 0
+    )
+    default_source_graph_gate = (
+        0.2
+        if str(model_cfg.get("product_smiles_memory_mode", "")).lower() == "source_primary"
+        or bool(product_cfg.get("smiles_source_token_atom_mask", product_cfg.get("source_token_atom_mask", False)))
+        else 0.0
+    )
+    model_cfg["product_smiles_source_graph_gate_init"] = float(
+        product_cfg.get(
+            "smiles_source_graph_gate_init",
+            model_cfg.get("product_smiles_source_graph_gate_init", default_source_graph_gate),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_graph_scale"] = float(
+        product_cfg.get(
+            "smiles_source_graph_scale",
+            model_cfg.get("product_smiles_source_graph_scale", 1.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_pair_bias"] = bool(
+        product_cfg.get(
+            "smiles_source_pair_bias",
+            model_cfg.get("product_smiles_source_pair_bias", False),
+        )
+    )
+    default_source_pair_bias_gate = 0.2 if bool(model_cfg["product_smiles_source_pair_bias"]) else 0.0
+    model_cfg["product_smiles_source_pair_bias_gate_init"] = float(
+        product_cfg.get(
+            "smiles_source_pair_bias_gate_init",
+            model_cfg.get("product_smiles_source_pair_bias_gate_init", default_source_pair_bias_gate),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_pair_bias_scale"] = float(
+        product_cfg.get(
+            "smiles_source_pair_bias_scale",
+            model_cfg.get("product_smiles_source_pair_bias_scale", 1.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_source_pair_bias_max"] = float(
+        product_cfg.get(
+            "smiles_source_pair_bias_max",
+            model_cfg.get("product_smiles_source_pair_bias_max", 4.0),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_vocab_size"] = int(
+        product_cfg.get(
+            "smiles_vocab_size",
+            model_cfg.get(
+                "product_smiles_vocab_size",
+                product_smiles_vocab_size(model_cfg["product_smiles_tokenizer"]),
+            ),
+        )
+        or product_smiles_vocab_size(model_cfg["product_smiles_tokenizer"])
+    )
+    model_cfg["use_product_atom_source_adapter"] = bool(
+        product_cfg.get(
+            "smiles_atom_source_adapter",
             product_cfg.get(
-                "smiles_token_encoder_enzyme_tokens",
+                "build_source_smiles_for_atom_adapter",
                 product_cfg.get(
-                    "smiles_token_enzyme_tokens",
-                    model_cfg.get("product_smiles_token_enzyme_tokens", False),
+                    "smiles_build_source_for_atom_adapter",
+                    model_cfg.get("use_product_atom_source_adapter", False),
                 ),
-            )
+            ),
         )
-        model_cfg["product_smiles_token_enzyme_gate_init"] = float(
-            product_cfg.get(
-                "smiles_token_enzyme_gate_init",
-                model_cfg.get("product_smiles_token_enzyme_gate_init", 0.2),
-            )
-            or 0.0
+    )
+    model_cfg["product_atom_source_adapter_vocab_size"] = int(
+        product_cfg.get(
+            "smiles_atom_source_adapter_vocab_size",
+            model_cfg.get("product_atom_source_adapter_vocab_size", model_cfg["product_smiles_vocab_size"]),
         )
-        model_cfg["product_smiles_token_enzyme_scale"] = float(
-            product_cfg.get(
-                "smiles_token_enzyme_scale",
-                model_cfg.get("product_smiles_token_enzyme_scale", 1.0),
-            )
-            or 0.0
+        or model_cfg["product_smiles_vocab_size"]
+    )
+    model_cfg["product_atom_source_adapter_max_len"] = int(
+        product_cfg.get(
+            "smiles_atom_source_adapter_max_len",
+            model_cfg.get("product_atom_source_adapter_max_len", model_cfg["product_smiles_max_len"]),
         )
-        model_cfg["product_smiles_token_enzyme_pair_bias"] = bool(
-            product_cfg.get(
-                "smiles_token_enzyme_pair_bias",
-                model_cfg.get("product_smiles_token_enzyme_pair_bias", False),
-            )
+        or model_cfg["product_smiles_max_len"]
+    )
+    model_cfg["product_atom_source_adapter_num_layers"] = int(
+        product_cfg.get(
+            "smiles_atom_source_adapter_num_layers",
+            model_cfg.get("product_atom_source_adapter_num_layers", model_cfg.get("product_smiles_source_num_layers", 2)),
         )
-        model_cfg["product_smiles_token_enzyme_pair_bias_gate_init"] = float(
-            product_cfg.get(
-                "smiles_token_enzyme_pair_bias_gate_init",
-                model_cfg.get("product_smiles_token_enzyme_pair_bias_gate_init", 0.2),
-            )
-            or 0.0
+        or 0
+    )
+    model_cfg["product_atom_source_adapter_num_heads"] = int(
+        product_cfg.get(
+            "smiles_atom_source_adapter_num_heads",
+            model_cfg.get("product_atom_source_adapter_num_heads", model_cfg.get("product_smiles_num_heads", 8)),
         )
-        model_cfg["product_smiles_token_enzyme_pair_bias_scale"] = float(
-            product_cfg.get(
-                "smiles_token_enzyme_pair_bias_scale",
-                model_cfg.get("product_smiles_token_enzyme_pair_bias_scale", 0.2),
-            )
-            or 0.0
+        or 1
+    )
+    model_cfg["product_atom_source_adapter_dropout"] = float(
+        product_cfg.get(
+            "smiles_atom_source_adapter_dropout",
+            model_cfg.get("product_atom_source_adapter_dropout", model_cfg.get("product_smiles_dropout", 0.05)),
         )
-        model_cfg["product_smiles_token_enzyme_pair_bias_max"] = float(
-            product_cfg.get(
-                "smiles_token_enzyme_pair_bias_max",
-                model_cfg.get("product_smiles_token_enzyme_pair_bias_max", 4.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_atom_source_adapter_hidden_mult"] = float(
+        product_cfg.get(
+            "smiles_atom_source_adapter_hidden_mult",
+            model_cfg.get("product_atom_source_adapter_hidden_mult", model_cfg.get("product_smiles_hidden_mult", 4.0)),
         )
-        model_cfg["product_smiles_token_ee_pair_bias"] = bool(
-            product_cfg.get(
-                "smiles_token_ee_pair_bias",
-                model_cfg.get("product_smiles_token_ee_pair_bias", False),
-            )
+        or 1.0
+    )
+    model_cfg["product_atom_source_adapter_gate_init"] = float(
+        product_cfg.get(
+            "smiles_atom_source_adapter_gate_init",
+            model_cfg.get("product_atom_source_adapter_gate_init", 0.0),
         )
-        model_cfg["product_smiles_source_copy_gate_init"] = float(
-            product_cfg.get(
-                "smiles_source_copy_gate_init",
-                model_cfg.get("product_smiles_source_copy_gate_init", 0.0),
-            )
-            or 0.0
+        or 0.0
+    )
+    model_cfg["product_atom_source_adapter_scale"] = float(
+        product_cfg.get(
+            "smiles_atom_source_adapter_scale",
+            model_cfg.get("product_atom_source_adapter_scale", 1.0),
         )
-        model_cfg["product_smiles_source_copy_gate_cap_start"] = float(
-            product_cfg.get(
-                "smiles_source_copy_gate_cap_start",
-                model_cfg.get("product_smiles_source_copy_gate_cap_start", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_copy_gate_cap_end"] = float(
-            product_cfg.get(
-                "smiles_source_copy_gate_cap_end",
-                model_cfg.get("product_smiles_source_copy_gate_cap_end", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_copy_gate_cap_warmup_steps"] = int(
-            product_cfg.get(
-                "smiles_source_copy_gate_cap_warmup_steps",
-                model_cfg.get("product_smiles_source_copy_gate_cap_warmup_steps", 0),
-            )
-            or 0
-        )
-        model_cfg["product_smiles_source_copy_step_offset"] = int(
-            product_cfg.get(
-                "smiles_source_copy_step_offset",
-                model_cfg.get("product_smiles_source_copy_step_offset", 0),
-            )
-            or 0
-        )
-        model_cfg["product_smiles_atom_memory_scale"] = float(
-            product_cfg.get(
-                "smiles_atom_memory_scale",
-                model_cfg.get("product_smiles_atom_memory_scale", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_pair_memory_scale"] = float(
-            product_cfg.get(
-                "smiles_pair_memory_scale",
-                model_cfg.get("product_smiles_pair_memory_scale", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_atom_memory_unmask_start_step"] = int(
-            product_cfg.get(
-                "smiles_atom_memory_unmask_start_step",
-                model_cfg.get("product_smiles_atom_memory_unmask_start_step", 0),
-            )
-            or 0
-        )
-        model_cfg["product_smiles_atom_memory_unmask_warmup_steps"] = int(
-            product_cfg.get(
-                "smiles_atom_memory_unmask_warmup_steps",
-                model_cfg.get("product_smiles_atom_memory_unmask_warmup_steps", 0),
-            )
-            or 0
-        )
-        default_source_graph_gate = (
-            0.2
-            if str(model_cfg.get("product_smiles_memory_mode", "")).lower() == "source_primary"
-            or bool(product_cfg.get("smiles_source_token_atom_mask", product_cfg.get("source_token_atom_mask", False)))
-            else 0.0
-        )
-        model_cfg["product_smiles_source_graph_gate_init"] = float(
-            product_cfg.get(
-                "smiles_source_graph_gate_init",
-                model_cfg.get("product_smiles_source_graph_gate_init", default_source_graph_gate),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_graph_scale"] = float(
-            product_cfg.get(
-                "smiles_source_graph_scale",
-                model_cfg.get("product_smiles_source_graph_scale", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_pair_bias"] = bool(
-            product_cfg.get(
-                "smiles_source_pair_bias",
-                model_cfg.get("product_smiles_source_pair_bias", False),
-            )
-        )
-        default_source_pair_bias_gate = 0.2 if bool(model_cfg["product_smiles_source_pair_bias"]) else 0.0
-        model_cfg["product_smiles_source_pair_bias_gate_init"] = float(
-            product_cfg.get(
-                "smiles_source_pair_bias_gate_init",
-                model_cfg.get("product_smiles_source_pair_bias_gate_init", default_source_pair_bias_gate),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_pair_bias_scale"] = float(
-            product_cfg.get(
-                "smiles_source_pair_bias_scale",
-                model_cfg.get("product_smiles_source_pair_bias_scale", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_source_pair_bias_max"] = float(
-            product_cfg.get(
-                "smiles_source_pair_bias_max",
-                model_cfg.get("product_smiles_source_pair_bias_max", 4.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_vocab_size"] = int(
-            product_cfg.get(
-                "smiles_vocab_size",
-                model_cfg.get(
-                    "product_smiles_vocab_size",
-                    product_smiles_vocab_size(model_cfg["product_smiles_tokenizer"]),
+        or 0.0
+    )
+    model_cfg["use_product_smiles_candidate_scorer"] = bool(
+        product_cfg.get(
+            "smiles_candidate_scorer",
+            model_cfg.get(
+                "use_product_smiles_candidate_scorer",
+                (
+                    float(cfg.get("loss", {}).get("lambda_product_smiles_candidate_scorer_bce", 0.0) or 0.0) > 0.0
+                    or float(cfg.get("loss", {}).get("lambda_product_smiles_candidate_scorer_list_ce", 0.0) or 0.0)
+                    > 0.0
                 ),
-            )
-            or product_smiles_vocab_size(model_cfg["product_smiles_tokenizer"])
+            ),
         )
-        model_cfg["use_product_atom_source_adapter"] = bool(
+    )
+    model_cfg["product_smiles_candidate_scorer_dropout"] = float(
+        product_cfg.get(
+            "smiles_candidate_scorer_dropout",
+            model_cfg.get("product_smiles_candidate_scorer_dropout", 0.05),
+        )
+        or 0.0
+    )
+    model_cfg["product_smiles_candidate_scorer_hidden_mult"] = float(
+        product_cfg.get(
+            "smiles_candidate_scorer_hidden_mult",
+            model_cfg.get("product_smiles_candidate_scorer_hidden_mult", 2.0),
+        )
+        or 2.0
+    )
+    product_cfg.setdefault("ts_guide_source", "predicted")
+    product_cfg.setdefault("ts_guide_mode", "static_pair_bias")
+    product_cfg.setdefault("use_step_synchronized_ts_guidance", False)
+    product_cfg.setdefault("cache_predicted_ts_guidance", False)
+    source_name = str(product_cfg.get("ts_guide_source", "")).lower()
+    if product_cfg.get("ts_guide_cache_dir") or source_name in {"cache", "cached", "precomputed"}:
+        cache_dir = str(product_cfg.get("ts_guide_cache_dir", data_cfg.get("ts_guidance_cache_dir", "")) or "")
+        if source_name in {"cache", "cached", "precomputed"} and not cache_dir:
+            raise ValueError("product.ts_guide_source=cache requires product.ts_guide_cache_dir or data.ts_guidance_cache_dir")
+        data_cfg["ts_guidance_cache_dir"] = cache_dir
+        data_cfg["ts_guidance_cache_key"] = str(product_cfg.get("ts_guide_cache_key", data_cfg.get("ts_guidance_cache_key", "D_hat_TS")))
+        data_cfg["ts_guidance_cache_required"] = bool(
             product_cfg.get(
-                "smiles_atom_source_adapter",
-                product_cfg.get(
-                    "build_source_smiles_for_atom_adapter",
-                    product_cfg.get(
-                        "smiles_build_source_for_atom_adapter",
-                        model_cfg.get("use_product_atom_source_adapter", False),
-                    ),
-                ),
+                "ts_guide_cache_required",
+                source_name in {"cache", "cached", "precomputed"},
             )
         )
-        model_cfg["product_atom_source_adapter_vocab_size"] = int(
-            product_cfg.get(
-                "smiles_atom_source_adapter_vocab_size",
-                model_cfg.get("product_atom_source_adapter_vocab_size", model_cfg["product_smiles_vocab_size"]),
-            )
-            or model_cfg["product_smiles_vocab_size"]
-        )
-        model_cfg["product_atom_source_adapter_max_len"] = int(
-            product_cfg.get(
-                "smiles_atom_source_adapter_max_len",
-                model_cfg.get("product_atom_source_adapter_max_len", model_cfg["product_smiles_max_len"]),
-            )
-            or model_cfg["product_smiles_max_len"]
-        )
-        model_cfg["product_atom_source_adapter_num_layers"] = int(
-            product_cfg.get(
-                "smiles_atom_source_adapter_num_layers",
-                model_cfg.get("product_atom_source_adapter_num_layers", model_cfg.get("product_smiles_source_num_layers", 2)),
-            )
-            or 0
-        )
-        model_cfg["product_atom_source_adapter_num_heads"] = int(
-            product_cfg.get(
-                "smiles_atom_source_adapter_num_heads",
-                model_cfg.get("product_atom_source_adapter_num_heads", model_cfg.get("product_smiles_num_heads", 8)),
-            )
-            or 1
-        )
-        model_cfg["product_atom_source_adapter_dropout"] = float(
-            product_cfg.get(
-                "smiles_atom_source_adapter_dropout",
-                model_cfg.get("product_atom_source_adapter_dropout", model_cfg.get("product_smiles_dropout", 0.05)),
-            )
-            or 0.0
-        )
-        model_cfg["product_atom_source_adapter_hidden_mult"] = float(
-            product_cfg.get(
-                "smiles_atom_source_adapter_hidden_mult",
-                model_cfg.get("product_atom_source_adapter_hidden_mult", model_cfg.get("product_smiles_hidden_mult", 4.0)),
-            )
-            or 1.0
-        )
-        model_cfg["product_atom_source_adapter_gate_init"] = float(
-            product_cfg.get(
-                "smiles_atom_source_adapter_gate_init",
-                model_cfg.get("product_atom_source_adapter_gate_init", 0.0),
-            )
-            or 0.0
-        )
-        model_cfg["product_atom_source_adapter_scale"] = float(
-            product_cfg.get(
-                "smiles_atom_source_adapter_scale",
-                model_cfg.get("product_atom_source_adapter_scale", 1.0),
-            )
-            or 0.0
-        )
-        model_cfg["use_product_smiles_candidate_scorer"] = bool(
-            product_cfg.get(
-                "smiles_candidate_scorer",
-                model_cfg.get(
-                    "use_product_smiles_candidate_scorer",
-                    (
-                        float(cfg.get("loss", {}).get("lambda_product_smiles_candidate_scorer_bce", 0.0) or 0.0) > 0.0
-                        or float(cfg.get("loss", {}).get("lambda_product_smiles_candidate_scorer_list_ce", 0.0) or 0.0)
-                        > 0.0
-                    ),
-                ),
-            )
-        )
-        model_cfg["product_smiles_candidate_scorer_dropout"] = float(
-            product_cfg.get(
-                "smiles_candidate_scorer_dropout",
-                model_cfg.get("product_smiles_candidate_scorer_dropout", 0.05),
-            )
-            or 0.0
-        )
-        model_cfg["product_smiles_candidate_scorer_hidden_mult"] = float(
-            product_cfg.get(
-                "smiles_candidate_scorer_hidden_mult",
-                model_cfg.get("product_smiles_candidate_scorer_hidden_mult", 2.0),
-            )
-            or 2.0
-        )
-    if task == "set_edits":
-        model_cfg["use_product_set_edit_decoder"] = True
-        model_cfg.setdefault("use_product_bond_head", False)
-        model_cfg["product_set_num_slots"] = int(
-            product_cfg.get("product_set_num_slots", model_cfg.get("product_set_num_slots", product_cfg.get("set_num_slots", 16)))
-            or 16
-        )
-        model_cfg["product_set_num_layers"] = int(
-            product_cfg.get("product_set_num_layers", model_cfg.get("product_set_num_layers", 3)) or 3
-        )
-        model_cfg["product_set_num_heads"] = int(
-            product_cfg.get("product_set_num_heads", model_cfg.get("product_set_num_heads", 8)) or 8
-        )
-        model_cfg["product_set_hidden_mult"] = float(
-            product_cfg.get("product_set_hidden_mult", model_cfg.get("product_set_hidden_mult", 4.0)) or 4.0
-        )
-        model_cfg["product_set_dropout"] = float(
-            product_cfg.get("product_set_dropout", model_cfg.get("product_set_dropout", 0.05)) or 0.05
-        )
-        model_cfg["product_set_num_value_classes"] = int(
-            product_cfg.get("product_set_num_value_classes", model_cfg.get("product_set_num_value_classes", 9)) or 9
-        )
-        if bool(product_cfg.get("decode_rc_gating", product_cfg.get("reaction_center_gating", False))) or float(
-            cfg.get("loss", {}).get("lambda_product_set_rc_bce", 0.0) or 0.0
-        ) > 0.0:
-            model_cfg["use_product_reaction_center_head"] = True
-    if task in {"bond", "categorical_bond_diffusion", "ar_edits", "smiles_ar", "set_edits"}:
-        product_cfg.setdefault("ts_guide_source", "predicted")
-        product_cfg.setdefault("ts_guide_mode", "static_pair_bias")
-        product_cfg.setdefault("use_step_synchronized_ts_guidance", False)
-        product_cfg.setdefault("cache_predicted_ts_guidance", False)
-        source_name = str(product_cfg.get("ts_guide_source", "")).lower()
-        if product_cfg.get("ts_guide_cache_dir") or source_name in {"cache", "cached", "precomputed"}:
-            cache_dir = str(product_cfg.get("ts_guide_cache_dir", data_cfg.get("ts_guidance_cache_dir", "")) or "")
-            if source_name in {"cache", "cached", "precomputed"} and not cache_dir:
-                raise ValueError("product.ts_guide_source=cache requires product.ts_guide_cache_dir or data.ts_guidance_cache_dir")
-            data_cfg["ts_guidance_cache_dir"] = cache_dir
-            data_cfg["ts_guidance_cache_key"] = str(product_cfg.get("ts_guide_cache_key", data_cfg.get("ts_guidance_cache_key", "D_hat_TS")))
-            data_cfg["ts_guidance_cache_required"] = bool(
-                product_cfg.get(
-                    "ts_guide_cache_required",
-                    source_name in {"cache", "cached", "precomputed"},
-                )
-            )
-        model_cfg["product_ts_guide_mode"] = str(product_cfg.get("ts_guide_mode", "static_pair_bias"))
-        model_cfg["product_ts_guide_detach"] = bool(product_cfg.get("ts_guide_detach", model_cfg.get("product_ts_guide_detach", True)))
-        model_cfg["product_ts_guide_activation_checkpoint"] = bool(
-            product_cfg.get("ts_guide_activation_checkpoint", model_cfg.get("product_ts_guide_activation_checkpoint", False))
-        )
-        model_cfg["product_ts_guide_num_rbf"] = int(product_cfg.get("ts_guide_num_rbf", 32))
-        model_cfg["product_ts_guide_cutoff_A"] = float(product_cfg.get("ts_guide_cutoff_A", data_cfg.get("max_ts_distance", 40.0)))
-        model_cfg["product_ts_guide_bias_scale"] = float(product_cfg.get("ts_guide_bias_scale", model_cfg.get("product_ts_guide_bias_scale", 1.0)) or 0.0)
-        model_cfg["product_ts_reactant_delta_bias"] = bool(product_cfg.get("ts_reactant_delta_bias", model_cfg.get("product_ts_reactant_delta_bias", False)))
-        model_cfg["product_ts_delta_num_rbf"] = int(product_cfg.get("ts_delta_num_rbf", model_cfg.get("product_ts_delta_num_rbf", 32)))
-        model_cfg["product_ts_delta_cutoff_A"] = float(product_cfg.get("ts_delta_cutoff_A", model_cfg.get("product_ts_delta_cutoff_A", 10.0)))
-        model_cfg["product_ts_delta_abs"] = bool(product_cfg.get("ts_delta_abs", model_cfg.get("product_ts_delta_abs", False)))
-    if task == "categorical_bond_diffusion":
-        model_cfg["use_product_bond_diffusion"] = True
-    if task == "geometry":
-        model_cfg["use_product_geometry_head"] = True
+    model_cfg["product_ts_guide_mode"] = str(product_cfg.get("ts_guide_mode", "static_pair_bias"))
+    model_cfg["product_ts_guide_detach"] = bool(product_cfg.get("ts_guide_detach", model_cfg.get("product_ts_guide_detach", True)))
+    model_cfg["product_ts_guide_activation_checkpoint"] = bool(
+        product_cfg.get("ts_guide_activation_checkpoint", model_cfg.get("product_ts_guide_activation_checkpoint", False))
+    )
+    model_cfg["product_ts_guide_num_rbf"] = int(product_cfg.get("ts_guide_num_rbf", 32))
+    model_cfg["product_ts_guide_cutoff_A"] = float(product_cfg.get("ts_guide_cutoff_A", data_cfg.get("max_ts_distance", 40.0)))
+    model_cfg["product_ts_guide_bias_scale"] = float(product_cfg.get("ts_guide_bias_scale", model_cfg.get("product_ts_guide_bias_scale", 1.0)) or 0.0)
+    model_cfg["product_ts_reactant_delta_bias"] = bool(product_cfg.get("ts_reactant_delta_bias", model_cfg.get("product_ts_reactant_delta_bias", False)))
+    model_cfg["product_ts_delta_num_rbf"] = int(product_cfg.get("ts_delta_num_rbf", model_cfg.get("product_ts_delta_num_rbf", 32)))
+    model_cfg["product_ts_delta_cutoff_A"] = float(product_cfg.get("ts_delta_cutoff_A", model_cfg.get("product_ts_delta_cutoff_A", 10.0)))
+    model_cfg["product_ts_delta_abs"] = bool(product_cfg.get("ts_delta_abs", model_cfg.get("product_ts_delta_abs", False)))
     if "distance_scale_A" not in model_cfg:
         model_cfg["distance_scale_A"] = float(data_cfg.get("distance_scale", 10.0))
     if "residual_target_scale_A" not in model_cfg and "residual_target_scale_A" in data_cfg:
@@ -9245,8 +4381,6 @@ def main() -> int:
 
     record_cache_path = data_cfg.pop("record_cache_path", None)
     if external_only:
-        if args.overfit_batch:
-            raise ValueError("data.external_only=true does not use --overfit-batch; set max_records in each external spec")
 
         def _build_fixed_external_split(raw_specs: Any, split_name: str) -> Dataset:
             specs = list(raw_specs or [])
@@ -9294,7 +4428,7 @@ def main() -> int:
                 dataset = Q15Stage1Dataset(**data_cfg, record_cache_path=cache_path, write_record_cache=True)
         else:
             dataset = Q15Stage1Dataset(**data_cfg)
-    if len(dataset) == 0 and not (allow_empty_base_train and extra_train_specs and not args.overfit_batch):
+    if len(dataset) == 0 and not (allow_empty_base_train and extra_train_specs and not False):
         raise RuntimeError("Product dataset is empty after availability filters")
     if len(dataset) == 0:
         rank0_print(rank, "base product dataset is empty; continuing with extra_train_datasets only")
@@ -9309,10 +4443,7 @@ def main() -> int:
             f"entries={len(getattr(dataset, 'product_smiles_canonical_cache', {}))} "
             f"required={bool(getattr(dataset, 'product_smiles_canonical_cache_required', False))}",
         )
-    if args.overfit_batch:
-        n = int(train_cfg.get("batch_size", 8)) * max(1, int(args.num_batches or 1))
-        splits = {"train": list(range(min(n, len(dataset)))), "val": list(range(min(n, len(dataset)))), "test": list(range(min(n, len(dataset))))}
-    elif fixed_external_splits is not None:
+    if fixed_external_splits is not None:
         splits = fixed_external_splits
     else:
         splits = split_indices_for_dataset(dataset, cfg, int(cfg.get("seed", 17)))
@@ -9396,98 +4527,9 @@ def main() -> int:
             ]
         )
     extra_dataset_info: list[dict[str, Any]] = []
-    default_external_task = "product_geometry" if task == "geometry" else "product"
-    fixed_mixed_overfit = bool(train_cfg.get("fixed_mixed_overfit_sources", False))
-    fixed_extra_val_datasets: list[tuple[str, Dataset]] = []
-    fixed_extra_test_datasets: list[tuple[str, Dataset]] = []
-    if fixed_mixed_overfit:
-        if args.overfit_batch:
-            raise ValueError("fixed_mixed_overfit_sources cannot be combined with --overfit-batch")
-        counts_cfg = _cfg_mapping(train_cfg.get("fixed_mixed_overfit_source_examples", {}))
-        total_examples = int(train_cfg.get("fixed_mixed_overfit_total_examples", 256) or 256)
-        default_counts = {
-            "enzyme": max(1, int(round(total_examples * 2.0 / 6.0))),
-            "uspto_mit": max(1, int(round(total_examples * 3.0 / 6.0))),
-            "rgd1": max(1, total_examples - max(1, int(round(total_examples * 2.0 / 6.0))) - max(1, int(round(total_examples * 3.0 / 6.0)))),
-        }
-        source_defaults = {"enzyme": total_examples, "uspto_mit": 0, "rgd1": 0} if counts_cfg else default_counts
-        source_counts = {
-            "enzyme": int(_lookup_cfg_number(counts_cfg, "enzyme", source_defaults["enzyme"])),
-            "uspto_mit": int(_lookup_cfg_number(counts_cfg, "uspto_mit", source_defaults["uspto_mit"])),
-            "rgd1": int(_lookup_cfg_number(counts_cfg, "rgd1", source_defaults["rgd1"])),
-        }
-        fixed_seed = int(train_cfg.get("fixed_mixed_overfit_seed", train_cfg.get("eval_subset_seed", cfg.get("seed", 17))))
-        fixed_strategy = str(train_cfg.get("fixed_mixed_overfit_subset_strategy", "stratified") or "stratified")
-
-        def _fixed_subset_for_source(
-            source_name: str,
-            source_dataset: Dataset,
-            *,
-            limit: int,
-            seed_offset: int,
-        ) -> Subset:
-            if limit <= 0:
-                raise ValueError(f"fixed_mixed_overfit source={source_name} has non-positive count: {limit}")
-            if len(source_dataset) < limit:
-                raise ValueError(
-                    f"fixed_mixed_overfit source={source_name} requested {limit} examples but dataset has {len(source_dataset)}"
-                )
-            selected = select_eval_indices(
-                source_dataset,  # type: ignore[arg-type]
-                list(range(len(source_dataset))),
-                max_examples=limit,
-                seed=fixed_seed + int(seed_offset),
-                strategy=fixed_strategy,
-            )
-            if len(selected) != limit:
-                raise RuntimeError(
-                    f"fixed_mixed_overfit source={source_name} selected {len(selected)} examples, expected {limit}"
-                )
-            return Subset(source_dataset, selected)
-
-        base_subset = _fixed_subset_for_source("enzyme", dataset, limit=source_counts["enzyme"], seed_offset=0)
-        fixed_train_parts: list[Dataset] = [base_subset]
-        val_subset = base_subset
-        full_val_subset = base_subset
-        test_subset = base_subset
-        train_subset = base_subset
-        ar_cache_prewarm_datasets = [
-            ("enzyme_overfit_trainval", base_subset),
-        ]
-        extra_dataset_info.append(
-            {"name": "enzyme_overfit", "split": "train=val=test", "size": len(base_subset), "weight": None, "spec": "fixed_mixed_overfit"}
-        )
-        seen_sources = {"enzyme"}
-        for spec_idx, raw_spec in enumerate(extra_train_specs):
-            spec = dict(raw_spec)
-            spec.pop("weight", None)
-            spec.pop("sampling_weight", None)
-            ds = build_external_q15_dataset(spec, default_split="train", default_task=default_external_task)
-            raw_name = str(raw_spec.get("name") or raw_spec.get("type") or f"external_{spec_idx}")
-            source_key = _val_source_key_from_extra_name(raw_name)
-            if source_key not in source_counts:
-                continue
-            limit = source_counts[source_key]
-            seed_offset = int(hashlib.sha1(str(raw_name).encode("utf-8")).hexdigest()[:8], 16) % 100000
-            subset = _fixed_subset_for_source(source_key, ds, limit=limit, seed_offset=seed_offset)
-            fixed_train_parts.append(subset)
-            fixed_extra_val_datasets.append((f"{raw_name}_overfit_val", subset))
-            fixed_extra_test_datasets.append((f"{raw_name}_overfit_test", subset))
-            ar_cache_prewarm_datasets.append((f"{raw_name}_overfit_trainval", subset))
-            extra_dataset_info.append(
-                {"name": f"{raw_name}_overfit", "split": "train=val=test", "size": len(subset), "weight": None, "spec": raw_spec}
-            )
-            seen_sources.add(source_key)
-        missing_sources = {key for key, value in source_counts.items() if int(value) > 0} - seen_sources
-        if missing_sources:
-            raise ValueError(f"fixed_mixed_overfit_sources missing configured sources: {sorted(missing_sources)}")
-        train_dataset = ConcatDataset(fixed_train_parts)
-        rank0_print(
-            rank,
-            "fixed mixed overfit enabled: "
-            f"counts={source_counts} total_train={len(train_dataset)} strategy={fixed_strategy} seed={fixed_seed}",
-        )
-    if extra_train_specs and not args.overfit_batch and not fixed_mixed_overfit:
+    default_external_task = ("product")
+    fixed_mixed_overfit = False
+    if extra_train_specs and not False and not fixed_mixed_overfit:
         mixed_datasets: list[Dataset] = []
         mixed_weights: list[float] = []
         mixed_names: list[str] = []
@@ -9528,7 +4570,7 @@ def main() -> int:
 
     def build_extra_eval_datasets(raw_specs: Any, *, default_split: str) -> list[tuple[str, Dataset]]:
         eval_datasets: list[tuple[str, Dataset]] = []
-        if not raw_specs or args.overfit_batch or fixed_mixed_overfit:
+        if not raw_specs or False or fixed_mixed_overfit:
             return eval_datasets
         for spec_idx, raw_spec in enumerate(raw_specs):
             spec = dict(raw_spec)
@@ -9539,10 +4581,10 @@ def main() -> int:
         return eval_datasets
 
     extra_val_datasets = (
-        fixed_extra_val_datasets if fixed_mixed_overfit else build_extra_eval_datasets(extra_val_specs, default_split="val")
+        (build_extra_eval_datasets(extra_val_specs, default_split="val"))
     )
     extra_test_datasets = (
-        fixed_extra_test_datasets if fixed_mixed_overfit else build_extra_eval_datasets(extra_test_specs, default_split="test")
+        (build_extra_eval_datasets(extra_test_specs, default_split="test"))
     )
     if extra_val_datasets and val_source_examples_cfg:
         selected_extra_val_datasets: list[tuple[str, Dataset]] = []
@@ -9578,12 +4620,8 @@ def main() -> int:
             weight_text = "" if weight is None else f",weight={weight}"
             summary_parts.append(f"{info.get('split')}:{info.get('name')} size={info.get('size')}{weight_text}")
         rank0_print(rank, "external datasets: " + "; ".join(summary_parts))
-    ar_labels_in_collate = task == "ar_edits" and bool(product_cfg.get("precompute_labels_in_collate", True))
-    set_labels_in_collate = task == "set_edits" and bool(product_cfg.get("precompute_labels_in_collate", True))
     smiles_labels_in_collate = task == "smiles_ar" and bool(product_cfg.get("precompute_labels_in_collate", True))
-    if ar_labels_in_collate or set_labels_in_collate:
-        product_collate_fn = ProductARLabelCollate(product_cfg, model_cfg)
-    elif smiles_labels_in_collate:
+    if smiles_labels_in_collate:
         product_collate_fn = ProductSMILESLabelCollate(product_cfg, model_cfg, is_train=False)
     else:
         product_collate_fn = q15_stage1_collate
@@ -9591,44 +4629,8 @@ def main() -> int:
         ProductSMILESLabelCollate(product_cfg, model_cfg, is_train=True) if smiles_labels_in_collate else product_collate_fn
     )
     worker_init_fn = make_worker_init_fn(train_cfg, rank=rank, world_size=world_size)
-    if ar_labels_in_collate:
-        rank0_print(rank, "Product AR labels will be built in DataLoader collate workers")
-        if isinstance(product_collate_fn, ProductARLabelCollate) and product_collate_fn.cache is not None:
-            rank0_print(
-                rank,
-                "Product AR label cache enabled: "
-                f"path={product_collate_fn.cache.path} mode={product_collate_fn.cache.mode} "
-                f"meta={product_collate_fn.cache.meta_hash[:12]}",
-            )
-    if set_labels_in_collate:
-        rank0_print(rank, "Product set-edit labels will be built in DataLoader collate workers")
     if smiles_labels_in_collate:
         rank0_print(rank, "Product SMILES labels will be built in DataLoader collate workers")
-    if args.precompute_ar_label_cache:
-        if not ar_labels_in_collate or not isinstance(product_collate_fn, ProductARLabelCollate):
-            raise RuntimeError("--precompute-ar-label-cache requires train.task=ar_edits with collate labels enabled")
-        if product_collate_fn.cache is not None:
-            product_collate_fn.cache.close()
-            product_collate_fn.cache.mode = "readwrite"
-        if distributed and rank != 0:
-            ddp_barrier(local_rank)
-            cleanup_distributed(distributed)
-            return 0
-        _precompute_product_ar_label_cache(
-            ar_cache_prewarm_datasets,
-            product_collate_fn,
-            batch_size=int(product_cfg.get("ar_label_cache_precompute_batch_size", train_cfg.get("batch_size", 64)) or 64),
-            num_workers=int(product_cfg.get("ar_label_cache_precompute_workers", train_cfg.get("num_workers", 0)) or 0),
-            pin_memory=False,
-            persistent_workers=bool(product_cfg.get("ar_label_cache_precompute_persistent_workers", False)),
-            prefetch_factor=int(product_cfg.get("ar_label_cache_precompute_prefetch_factor", train_cfg.get("prefetch_factor", 2)) or 2),
-            worker_init_fn=worker_init_fn,
-            rank=rank,
-        )
-        if distributed:
-            ddp_barrier(local_rank)
-        cleanup_distributed(distributed)
-        return 0
 
     def make_loader(
         subset: Dataset,
@@ -9636,11 +4638,11 @@ def main() -> int:
         is_train: bool,
     ) -> tuple[DataLoader, DistributedSampler | AtomBucketDistributedBatchSampler | WeightedDistributedSampler | None]:
         batch_size = int(train_cfg.get("batch_size", 32) if is_train else train_cfg.get("eval_batch_size", train_cfg.get("batch_size", 32)))
-        shuffle = bool(train_cfg.get("shuffle", True)) if is_train and not args.overfit_batch else False
+        shuffle = bool(train_cfg.get("shuffle", True)) if is_train and not False else False
         sampler = None
         sample_weights = None
         supports_subset_records = isinstance(subset, Subset)
-        group_balance = bool(is_train and train_cfg.get("balance_by_mapped_reaction", False) and not args.overfit_batch and supports_subset_records)
+        group_balance = bool(is_train and train_cfg.get("balance_by_mapped_reaction", False) and not False and supports_subset_records)
         if group_balance:
             sample_weights = group_balance_sample_weights(
                 subset,
@@ -9757,7 +4759,7 @@ def main() -> int:
 
     init_model_cfg = {key: value for key, value in model_cfg.items() if key not in PRODUCT_RUNTIME_MODEL_KEYS}
     seed_all(int(train_cfg.get("model_init_seed", cfg.get("seed", 17))))
-    model = ZymProModel(**dims, **init_model_cfg).to(device)
+    model = ZymProModel(**dims, **ZymProModel.config_kwargs(init_model_cfg)).to(device)
     seed_all(int(cfg.get("seed", 17)) + rank)
     load_from = model_cfg.get("load_encoder_from")
     if load_from:
@@ -9812,9 +4814,9 @@ def main() -> int:
             require_prefix_matches=bool(spec.get("strict", model_cfg.get("strict_frozen_prefix_load", True))),
         )
     configure_freezing(model, model_cfg, step=0)
-    assert_all_non_unizyme_trainable(model, train_cfg, rank=rank)
+    None
     opt = make_optimizer(model, train_cfg, model_cfg)
-    assert_trainable_unimol2_ready(model, opt, first_batch, train_cfg, model_cfg, rank=rank)
+    None
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
     rank0_print(rank, f"optimizer ready: trainable_params={trainable_params} total_params={total_params}")
@@ -9900,12 +4902,6 @@ def main() -> int:
     if "smiles_tokenizer" in product_cfg and "product_smiles_tokenizer" not in loss_cfg:
         loss_cfg["product_smiles_tokenizer"] = product_cfg["smiles_tokenizer"]
     train_loss_cfg = make_train_loss_cfg(loss_cfg, train_cfg)
-    geometry_teacher_force_bonds = bool(
-        train_cfg.get(
-            "product_geometry_teacher_force_bonds",
-            model_cfg.get("product_geometry_teacher_force_bonds", False),
-        )
-    )
     step = 0
     best_metric = float("-inf") if early_stop_mode == "max" else float("inf")
     early_stop_best_metric = best_metric
@@ -10227,125 +5223,19 @@ def main() -> int:
         seed_offset: int = 0,
         smiles_decode_loader: DataLoader | None = None,
     ) -> dict[str, Any]:
-        if task == "ar_edits":
-            return evaluate_ar(
-                train_model,
-                eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                product_cfg=product_cfg,
-                model_cfg=model_cfg,
-                max_examples=val_eval_max_examples,
-                max_batches=val_eval_max_batches,
-                feature_dims=dims,
-            )
-        if task == "smiles_ar":
-            set_product_smiles_copy_step(train_model, int(step))
-            return evaluate_smiles(
-                train_model,
-                eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                product_cfg=product_cfg,
-                model_cfg=model_cfg,
-                max_examples=val_eval_max_examples,
-                max_batches=val_eval_max_batches,
-                feature_dims=dims,
-                decode_loader=smiles_decode_loader,
-            )
-        if task == "set_edits":
-            return evaluate_set_edits(
-                train_model,
-                eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                product_cfg=product_cfg,
-                model_cfg=model_cfg,
-                max_examples=val_eval_max_examples,
-                max_batches=val_eval_max_batches,
-                feature_dims=dims,
-            )
-        if task in {"bond", "categorical_bond_diffusion"}:
-            seed_base = int(cfg.get("seed", 17)) + int(step) + int(seed_offset)
-            if task == "categorical_bond_diffusion":
-                rollout_metrics = evaluate(
-                    train_model,
-                    eval_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    task=task,
-                    product_cfg=product_cfg,
-                    seed=seed_base,
-                    eval_mode="rollout",
-                    max_examples=val_eval_max_examples,
-                    max_batches=val_eval_max_batches,
-                    feature_dims=dims,
-                )
-                out_metrics = dict(rollout_metrics)
-                out_metrics.update({f"rollout_{key}": value for key, value in rollout_metrics.items()})
-                if bool(train_cfg.get("eval_teacher_forced", True)):
-                    teacher_metrics = evaluate(
-                        train_model,
-                        eval_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        task=task,
-                        product_cfg=product_cfg,
-                        seed=seed_base + 1009,
-                        eval_mode="teacher_forced",
-                        max_examples=val_eval_max_examples,
-                        max_batches=val_eval_max_batches,
-                        feature_dims=dims,
-                    )
-                    out_metrics.update({f"teacher_forced_{key}": value for key, value in teacher_metrics.items()})
-                if bool(train_cfg.get("eval_reactant_start", True)):
-                    reactant_metrics = evaluate(
-                        train_model,
-                        eval_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        task=task,
-                        product_cfg=product_cfg,
-                        seed=seed_base + 2003,
-                        eval_mode="reactant_start",
-                        max_examples=val_eval_max_examples,
-                        max_batches=val_eval_max_batches,
-                        feature_dims=dims,
-                    )
-                    out_metrics.update({f"reactant_start_{key}": value for key, value in reactant_metrics.items()})
-                return out_metrics
-            return evaluate(
-                train_model,
-                eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                task=task,
-                product_cfg=product_cfg,
-                seed=seed_base,
-                max_examples=val_eval_max_examples,
-                max_batches=val_eval_max_batches,
-                feature_dims=dims,
-            )
-        return evaluate_geometry(
+        set_product_smiles_copy_step(train_model, int(step))
+        return evaluate_smiles(
             train_model,
             eval_loader,
             device,
             loss_cfg,
             distributed=distributed,
-            distance_scale=distance_scale,
-            teacher_force_bonds=geometry_teacher_force_bonds,
-            infer_ddim_steps=int(train_cfg.get("product_inference_ddim_steps", 0)),
-            infer_seed=int(cfg.get("seed", 17)) + int(step) + int(seed_offset),
-            infer_max_examples=int(train_cfg.get("product_inference_max_examples", 0)),
-            max_product_distance_A=max_product_distance_A,
+            product_cfg=product_cfg,
+            model_cfg=model_cfg,
+            max_examples=val_eval_max_examples,
+            max_batches=val_eval_max_batches,
             feature_dims=dims,
+            decode_loader=smiles_decode_loader,
         )
 
     if args.eval_only:
@@ -10376,7 +5266,6 @@ def main() -> int:
             eval_only_loaders[eval_only_split],
             smiles_decode_loader=eval_only_smiles_decode_loader,
         )
-        main_val_metrics = dict(val_metrics)
         extra_metrics_by_source: dict[str, dict[str, Any]] = {}
         if eval_only_split == "val" and extra_val_loaders and bool(train_cfg.get("eval_extra_datasets", True)):
             extra_eval_max_examples = (
@@ -10408,14 +5297,6 @@ def main() -> int:
                 "eval_only": True,
                 **{f"val/{key}": value for key, value in val_metrics.items()},
             }
-            if extra_metrics_by_source:
-                row.update(
-                    build_product_ar_source_val_row(
-                        main_metrics=main_val_metrics,
-                        extra_metrics_by_source=extra_metrics_by_source,
-                        train_cfg=train_cfg,
-                    )
-                )
             append_event(events_path, row)
             if wandb_run is not None:
                 payload = wandb_numeric_payload(row)
@@ -10443,7 +5324,7 @@ def main() -> int:
             set_group_lrs(opt, lr_now, step=step)
             batch = to_device(raw_batch, device)
             batch = pad_batch_feature_dims(batch, dims)
-            enforce_unimol2_raw_batch(batch, train_cfg, step=step)
+            None
             amp_context = torch.autocast(device_type=device.type, dtype=autocast_dtype) if autocast_enabled else nullcontext()
             sync_context = (
                 train_model.no_sync()
@@ -10451,140 +5332,17 @@ def main() -> int:
                 else nullcontext()
             )
             with sync_context, amp_context:
-                if task == "bond":
-                    direct_bond_state = None
-                    direct_state_mode = str(product_cfg.get("direct_bond_state", "reactant") or "reactant").lower()
-                    if direct_state_mode in {"reactant", "r", "b_r", "br"}:
-                        direct_bond_state = product_reactant_bond_state(train_model, batch)
-                    elif direct_state_mode not in {"none", "off", "false"}:
-                        raise ValueError(f"unsupported product.direct_bond_state: {direct_state_mode}")
-                    out = train_model(
-                        batch,
-                        task="product_bonds",
-                        product_bond_state=direct_bond_state,
-                        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                    )
-                    metrics = compute_product_bond_loss(out, batch, train_loss_cfg)
-                    metrics = add_product_bond_diffusion_metrics(metrics, out, batch)
-                elif task == "categorical_bond_diffusion":
-                    train_reactant_state_prob = float(
-                        product_cfg.get(
-                            "train_reactant_state_prob",
-                            train_cfg.get("product_train_reactant_state_prob", 0.0),
-                        )
-                        or 0.0
-                    )
-                    forced_t = None
-                    forced_bond_state = None
-                    train_reactant_state_used = False
-                    if train_reactant_state_prob > 0.0:
-                        use_hard = bool(torch.rand((), device=device) < train_reactant_state_prob)
-                        if use_hard:
-                            base_model = train_model.module if hasattr(train_model, "module") else train_model
-                            base_model.scheduler.to(device)
-                            forced_t = torch.full(
-                                (batch["D_R"].shape[0],),
-                                int(base_model.scheduler.num_timesteps) - 1,
-                                device=device,
-                                dtype=torch.long,
-                            )
-                            forced_bond_state = product_initial_bond_state(train_model, batch)
-                            train_reactant_state_used = True
-                    out = train_model(
-                        batch,
-                        task="product_bond_diffusion",
-                        t=forced_t,
-                        product_bond_state=forced_bond_state,
-                        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                    )
-                    metrics = compute_product_bond_loss(out, batch, train_loss_cfg)
-                    metrics = add_product_bond_diffusion_metrics(metrics, out, batch)
-                    metrics["product_train_reactant_state_used"] = metrics["loss"].new_tensor(1.0 if train_reactant_state_used else 0.0)
-                    metrics = add_reactant_start_training_loss(
-                        train_model,
-                        batch,
-                        metrics,
-                        train_loss_cfg,
-                        product_cfg,
-                    )
-                    if not bool(train_cfg.get("sequential_rollout_prefix_backward", False)):
-                        metrics = add_rollout_prefix_training_loss(
-                            train_model,
-                            batch,
-                            metrics,
-                            train_loss_cfg,
-                            product_cfg,
-                        )
-                elif task == "ar_edits":
-                    batch = ensure_product_ar_batch_labels(batch, product_cfg, model_cfg)
-                    batch = add_product_component_batch_labels(batch, product_cfg)
-                    ss_prob = _product_ar_scheduled_sampling_prob(product_cfg, train_cfg, step)
-                    batch["product_ar_scheduled_sampling_prob"] = torch.tensor(
-                        ss_prob,
-                        device=batch["D_R"].device,
-                        dtype=batch["D_R"].dtype,
-                    )
-                    out = train_model(
-                        batch,
-                        task="product_ar_edits",
-                        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                    )
-                    metrics = compute_product_ar_edit_loss(out, batch, train_loss_cfg)
-                    if "product_ar_teacher_steps_used" in out:
-                        metrics["product_ar_teacher_steps_used"] = out["product_ar_teacher_steps_used"]
-                    if "product_ar_flat_teacher_steps_used" in out:
-                        metrics["product_ar_flat_teacher_steps_used"] = out["product_ar_flat_teacher_steps_used"]
-                elif task == "smiles_ar":
-                    batch = ensure_product_smiles_batch_labels(batch, product_cfg, model_cfg)
-                    batch = ensure_product_smiles_candidate_scorer_batch(batch, train_loss_cfg)
-                    set_product_smiles_copy_step(train_model, step)
-                    out = train_model(
-                        batch,
-                        task="product_smiles",
-                        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                    )
-                    metrics = compute_product_smiles_loss(out, batch, train_loss_cfg)
-                elif task == "set_edits":
-                    batch = ensure_product_ar_batch_labels(batch, product_cfg, model_cfg)
-                    out = train_model(
-                        batch,
-                        task="product_set_edits",
-                        product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
-                        product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
-                        product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
-                    )
-                    metrics = compute_product_set_edit_loss(out, batch, train_loss_cfg)
-                else:
-                    bond_logits = None
-                    if not geometry_teacher_force_bonds:
-                        with torch.no_grad():
-                            bond_out = model.forward_product_bonds(batch)
-                            bond_logits = bond_out["product_bond_logits"].detach()
-                    out = train_model(
-                        batch,
-                        task="product_geometry",
-                        product_bond_logits=bond_logits,
-                        teacher_force_bonds=geometry_teacher_force_bonds,
-                    )
-                    if bond_logits is not None:
-                        out["product_bond_logits"] = bond_logits
-                    metrics = compute_product_geometry_loss(out, batch, loss_cfg, distance_scale=distance_scale)
-                if task in {"bond", "categorical_bond_diffusion"}:
-                    metrics = maybe_add_ts_aux_loss(
-                        train_model,
-                        batch,
-                        metrics,
-                        train_loss_cfg,
-                        distance_scale=distance_scale,
-                    )
+                batch = ensure_product_smiles_batch_labels(batch, product_cfg, model_cfg)
+                batch = batch
+                set_product_smiles_copy_step(train_model, step)
+                out = train_model(
+                    batch,
+                    task="product_smiles",
+                    product_ts_guide_source=str(product_cfg.get("ts_guide_source", "predicted")),
+                    product_ts_guide_mode=str(product_cfg.get("ts_guide_mode", "static_pair_bias")),
+                    product_ts_guide_oracle_prob=float(product_cfg.get("ts_guide_oracle_prob", 0.0) or 0.0),
+                )
+                metrics = compute_product_smiles_loss(out, batch, train_loss_cfg)
             loss = metrics["loss"]
             force_use = zero_force_use_loss(
                 model,
@@ -10593,27 +5351,6 @@ def main() -> int:
             if force_use is not None:
                 loss = loss + force_use
             (loss / float(grad_accum_steps)).backward()
-            if task == "categorical_bond_diffusion" and bool(train_cfg.get("sequential_rollout_prefix_backward", False)):
-                with amp_context:
-                    prefix_metrics = add_rollout_prefix_training_loss(
-                        train_model,
-                        batch,
-                        {"loss": loss.detach().new_zeros(())},
-                        train_loss_cfg,
-                        product_cfg,
-                    )
-                prefix_loss = prefix_metrics.get("loss")
-                if prefix_loss is not None and bool(getattr(prefix_loss, "requires_grad", False)):
-                    (prefix_loss / float(grad_accum_steps)).backward()
-                merged_metrics = dict(metrics)
-                if "loss" in prefix_metrics:
-                    merged_metrics["loss"] = metrics["loss"].detach() + prefix_metrics["loss"].detach()
-                for key, value in prefix_metrics.items():
-                    if key == "loss":
-                        continue
-                    if key.startswith("rollout_prefix"):
-                        merged_metrics[key] = value.detach() if torch.is_tensor(value) else value
-                metrics = merged_metrics
             log_now = step == 1 or step % log_every == 0
             unimol2_grad_row: dict[str, float] = {}
             require_unimol2 = bool(train_cfg.get("require_trainable_unimol2", False))
@@ -10697,27 +5434,6 @@ def main() -> int:
                 opt.zero_grad(set_to_none=True)
             if log_now:
                 rollout_probe_metrics: dict[str, float] = {}
-                rollout_probe_every = int(train_cfg.get("train_rollout_probe_every", 0) or 0)
-                if rank == 0 and task == "categorical_bond_diffusion" and rollout_probe_every > 0 and step % rollout_probe_every == 0:
-                    with torch.no_grad():
-                        probe_out = sample_product_bond_logits(
-                            model,
-                            batch,
-                            product_cfg=product_cfg,
-                            device=device,
-                            seed=int(cfg.get("seed", 17)) + step + 12345,
-                        )
-                        probe_metrics = compute_product_bond_loss(probe_out, batch, loss_cfg)
-                        probe_metrics = add_product_bond_diffusion_metrics(probe_metrics, probe_out, batch)
-                    for probe_key in (
-                        "loss",
-                        "change_F1_threshold_best",
-                        "topk_k8_F1",
-                        "adaptive_k_F1",
-                        "matrix_exact_match_threshold_best",
-                    ):
-                        if probe_key in probe_metrics:
-                            rollout_probe_metrics[f"rollout_probe_{probe_key}"] = float(probe_metrics[probe_key].detach().cpu())
                 train_total_loss_key = "loss_product_ar_total" if "loss_product_ar_total" in metrics else "loss"
                 train_total_loss_mean = _distributed_mean_value(
                     metrics.get(train_total_loss_key, metrics.get("loss", torch.tensor(0.0, device=device))),
@@ -10741,7 +5457,7 @@ def main() -> int:
                     **{
                         key: float(value.detach().cpu())
                         for key, value in metrics.items()
-                        if key in (BOND_METRIC_KEYS if task in {"bond", "categorical_bond_diffusion", "ar_edits", "smiles_ar", "set_edits"} else PRODUCT_GEOMETRY_METRIC_KEYS)
+                        if key in ((PRODUCT_METRIC_KEYS))
                     },
                     **rollout_probe_metrics,
                 }
@@ -10792,126 +5508,20 @@ def main() -> int:
             ):
                 if val_sampler is not None:
                     val_sampler.set_epoch(0)
-                if task == "ar_edits":
-                    val_metrics = evaluate_ar(
-                        train_model,
-                        val_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        product_cfg=product_cfg,
-                        model_cfg=model_cfg,
-                        max_examples=val_eval_max_examples,
-                        max_batches=val_eval_max_batches,
-                        feature_dims=dims,
-                    )
-                elif task == "smiles_ar":
-                    set_product_smiles_copy_step(train_model, step)
-                    val_metrics = evaluate_smiles(
-                        train_model,
-                        val_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        product_cfg=product_cfg,
-                        model_cfg=model_cfg,
-                        max_examples=val_eval_max_examples,
-                        max_batches=val_eval_max_batches,
-                        feature_dims=dims,
-                        decode_loader=val_smiles_decode_loader,
-                    )
-                elif task == "set_edits":
-                    val_metrics = evaluate_set_edits(
-                        train_model,
-                        val_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        product_cfg=product_cfg,
-                        model_cfg=model_cfg,
-                        max_examples=val_eval_max_examples,
-                        max_batches=val_eval_max_batches,
-                        feature_dims=dims,
-                    )
-                elif task in {"bond", "categorical_bond_diffusion"}:
-                    if task == "categorical_bond_diffusion":
-                        rollout_metrics = evaluate(
-                            train_model,
-                            val_loader,
-                            device,
-                            loss_cfg,
-                            distributed=distributed,
-                            task=task,
-                            product_cfg=product_cfg,
-                            seed=int(cfg.get("seed", 17)) + step,
-                            eval_mode="rollout",
-                            max_examples=val_eval_max_examples,
-                            max_batches=val_eval_max_batches,
-                        )
-                        val_metrics = dict(rollout_metrics)
-                        val_metrics.update({f"rollout_{key}": value for key, value in rollout_metrics.items()})
-                        if bool(train_cfg.get("eval_teacher_forced", True)):
-                            teacher_metrics = evaluate(
-                                train_model,
-                                val_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                task=task,
-                                product_cfg=product_cfg,
-                                seed=int(cfg.get("seed", 17)) + step + 1009,
-                                eval_mode="teacher_forced",
-                                max_examples=val_eval_max_examples,
-                                max_batches=val_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                            val_metrics.update({f"teacher_forced_{key}": value for key, value in teacher_metrics.items()})
-                        if bool(train_cfg.get("eval_reactant_start", True)):
-                            reactant_metrics = evaluate(
-                                train_model,
-                                val_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                task=task,
-                                product_cfg=product_cfg,
-                                seed=int(cfg.get("seed", 17)) + step + 2003,
-                                eval_mode="reactant_start",
-                                max_examples=val_eval_max_examples,
-                                max_batches=val_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                            val_metrics.update({f"reactant_start_{key}": value for key, value in reactant_metrics.items()})
-                    else:
-                        val_metrics = evaluate(
-                            train_model,
-                            val_loader,
-                            device,
-                            loss_cfg,
-                            distributed=distributed,
-                            task=task,
-                            product_cfg=product_cfg,
-                            seed=int(cfg.get("seed", 17)) + step,
-                            max_examples=val_eval_max_examples,
-                            max_batches=val_eval_max_batches,
-                            feature_dims=dims,
-                        )
-                else:
-                    val_metrics = evaluate_geometry(
-                        train_model,
-                        val_loader,
-                        device,
-                        loss_cfg,
-                        distributed=distributed,
-                        distance_scale=distance_scale,
-                        teacher_force_bonds=geometry_teacher_force_bonds,
-                        infer_ddim_steps=int(train_cfg.get("product_inference_ddim_steps", 0)),
-                        infer_seed=int(cfg.get("seed", 17)) + step,
-                        infer_max_examples=int(train_cfg.get("product_inference_max_examples", 0)),
-                        max_product_distance_A=max_product_distance_A,
-                        feature_dims=dims,
-                    )
-                main_val_metrics = dict(val_metrics)
+                set_product_smiles_copy_step(train_model, step)
+                val_metrics = evaluate_smiles(
+                    train_model,
+                    val_loader,
+                    device,
+                    loss_cfg,
+                    distributed=distributed,
+                    product_cfg=product_cfg,
+                    model_cfg=model_cfg,
+                    max_examples=val_eval_max_examples,
+                    max_batches=val_eval_max_batches,
+                    feature_dims=dims,
+                    decode_loader=val_smiles_decode_loader,
+                )
                 extra_metrics_by_source: dict[str, dict[str, Any]] = {}
                 if extra_val_loaders and bool(train_cfg.get("eval_extra_datasets", True)):
                     extra_eval_max_examples = (
@@ -10922,79 +5532,19 @@ def main() -> int:
                     extra_eval_max_batches = int(train_cfg.get("extra_eval_max_batches", val_eval_max_batches) or 0)
                     for extra_name, extra_loader in extra_val_loaders:
                         safe_name = _safe_eval_name(extra_name)
-                        if task == "ar_edits":
-                            extra_metrics = evaluate_ar(
-                                train_model,
-                                extra_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                product_cfg=product_cfg,
-                                model_cfg=model_cfg,
-                                max_examples=extra_eval_max_examples,
-                                max_batches=extra_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                        elif task == "smiles_ar":
-                            set_product_smiles_copy_step(train_model, step)
-                            extra_metrics = evaluate_smiles(
-                                train_model,
-                                extra_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                product_cfg=product_cfg,
-                                model_cfg=model_cfg,
-                                max_examples=extra_eval_max_examples,
-                                max_batches=extra_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                        elif task == "set_edits":
-                            extra_metrics = evaluate_set_edits(
-                                train_model,
-                                extra_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                product_cfg=product_cfg,
-                                model_cfg=model_cfg,
-                                max_examples=extra_eval_max_examples,
-                                max_batches=extra_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                        elif task in {"bond", "categorical_bond_diffusion"}:
-                            extra_eval_mode = None
-                            if task == "categorical_bond_diffusion":
-                                extra_eval_mode = str(train_cfg.get("extra_eval_mode", "reactant_start") or "reactant_start")
-                            extra_metrics = evaluate(
-                                train_model,
-                                extra_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                task=task,
-                                product_cfg=product_cfg,
-                                seed=int(cfg.get("seed", 17)) + step + 3001,
-                                eval_mode=extra_eval_mode,
-                                max_examples=extra_eval_max_examples,
-                                max_batches=extra_eval_max_batches,
-                                feature_dims=dims,
-                            )
-                        else:
-                            extra_metrics = evaluate_geometry(
-                                train_model,
-                                extra_loader,
-                                device,
-                                loss_cfg,
-                                distributed=distributed,
-                                distance_scale=distance_scale,
-                                teacher_force_bonds=geometry_teacher_force_bonds,
-                                infer_ddim_steps=int(train_cfg.get("product_inference_ddim_steps", 0)),
-                                infer_seed=int(cfg.get("seed", 17)) + step + 3001,
-                                infer_max_examples=extra_eval_max_examples,
-                                max_product_distance_A=max_product_distance_A,
-                                feature_dims=dims,
-                            )
+                        set_product_smiles_copy_step(train_model, step)
+                        extra_metrics = evaluate_smiles(
+                            train_model,
+                            extra_loader,
+                            device,
+                            loss_cfg,
+                            distributed=distributed,
+                            product_cfg=product_cfg,
+                            model_cfg=model_cfg,
+                            max_examples=extra_eval_max_examples,
+                            max_batches=extra_eval_max_batches,
+                            feature_dims=dims,
+                        )
                         source_key = _val_source_key_from_extra_name(safe_name)
                         extra_metrics_by_source[source_key] = dict(extra_metrics)
                         val_metrics.update({f"extra/{safe_name}/{key}": value for key, value in extra_metrics.items()})
@@ -11007,14 +5557,6 @@ def main() -> int:
                         "elapsed_sec": round(time.time() - started, 3),
                         **{f"val/{key}": value for key, value in val_metrics.items()},
                     }
-                    if task == "ar_edits" and extra_metrics_by_source:
-                        row.update(
-                            build_product_ar_source_val_row(
-                                main_metrics=main_val_metrics,
-                                extra_metrics_by_source=extra_metrics_by_source,
-                                train_cfg=train_cfg,
-                            )
-                        )
                     if early_stop_metric not in row:
                         raise KeyError(
                             f"configured early_stop_metric {early_stop_metric!r} was not measured; "
@@ -11120,9 +5662,9 @@ def main() -> int:
                     break
             if not unbounded_steps and step >= max_steps:
                 break
-            if args.num_batches and not args.overfit_batch and step >= args.num_batches:
+            if args.num_batches and not False and step >= args.num_batches:
                 break
-        if stopped_early or (args.num_batches and not args.overfit_batch and step >= args.num_batches):
+        if stopped_early or (args.num_batches and not False and step >= args.num_batches):
             break
         epoch += 1
 
@@ -11163,9 +5705,7 @@ def main() -> int:
         train_cfg.get("final_eval_max_batches", train_cfg.get("test_eval_max_batches", 0)) or 0
     )
     final_product_cfg = (
-        build_final_product_eval_config(product_cfg)
-        if task == "smiles_ar"
-        else product_cfg
+        (build_final_product_eval_config(product_cfg))
     )
     if bool(train_cfg.get("skip_final_eval", False)):
         if rank == 0:
@@ -11216,203 +5756,38 @@ def main() -> int:
         final_eval_subset = Subset(dataset, selected_final_indices)
         final_eval_loader, _ = make_loader(final_eval_subset, is_train=False)
         final_eval_max_examples = 0
-    if task == "ar_edits":
-        test_metrics = evaluate_ar(
-            train_model,
-            final_eval_loader,
-            device,
-            loss_cfg,
-            distributed=distributed,
-            product_cfg=final_product_cfg,
-            model_cfg=model_cfg,
-            max_examples=final_eval_max_examples,
-            max_batches=final_eval_max_batches,
-            feature_dims=dims,
-        )
-    elif task == "smiles_ar":
-        set_product_smiles_copy_step(train_model, int(step))
-        test_metrics = evaluate_smiles(
-            train_model,
-            final_eval_loader,
-            device,
-            loss_cfg,
-            distributed=distributed,
-            product_cfg=final_product_cfg,
-            model_cfg=model_cfg,
-            max_examples=final_eval_max_examples,
-            max_batches=final_eval_max_batches,
-            feature_dims=dims,
-        )
-    elif task == "set_edits":
-        test_metrics = evaluate_set_edits(
-            train_model,
-            final_eval_loader,
-            device,
-            loss_cfg,
-            distributed=distributed,
-            product_cfg=product_cfg,
-            model_cfg=model_cfg,
-            max_examples=final_eval_max_examples,
-            max_batches=final_eval_max_batches,
-            feature_dims=dims,
-        )
-    elif task in {"bond", "categorical_bond_diffusion"}:
-        if task == "categorical_bond_diffusion":
-            rollout_metrics = evaluate(
-                train_model,
-                final_eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                task=task,
-                product_cfg=product_cfg,
-                seed=int(cfg.get("seed", 17)) + step + 100000,
-                eval_mode="rollout",
-                max_examples=final_eval_max_examples,
-                max_batches=final_eval_max_batches,
-            )
-            test_metrics = dict(rollout_metrics)
-            test_metrics.update({f"rollout_{key}": value for key, value in rollout_metrics.items()})
-            if bool(train_cfg.get("eval_teacher_forced", True)):
-                teacher_metrics = evaluate(
-                    train_model,
-                    final_eval_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    task=task,
-                    product_cfg=final_product_cfg,
-                    seed=int(cfg.get("seed", 17)) + step + 101009,
-                    eval_mode="teacher_forced",
-                    max_examples=final_eval_max_examples,
-                    max_batches=final_eval_max_batches,
-                    feature_dims=dims,
-                )
-                test_metrics.update({f"teacher_forced_{key}": value for key, value in teacher_metrics.items()})
-            if bool(train_cfg.get("eval_reactant_start", True)):
-                reactant_metrics = evaluate(
-                    train_model,
-                    final_eval_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    task=task,
-                    product_cfg=product_cfg,
-                    seed=int(cfg.get("seed", 17)) + step + 102003,
-                    eval_mode="reactant_start",
-                    max_examples=final_eval_max_examples,
-                    max_batches=final_eval_max_batches,
-                    feature_dims=dims,
-                )
-                test_metrics.update({f"reactant_start_{key}": value for key, value in reactant_metrics.items()})
-        else:
-            test_metrics = evaluate(
-                train_model,
-                final_eval_loader,
-                device,
-                loss_cfg,
-                distributed=distributed,
-                task=task,
-                product_cfg=product_cfg,
-                seed=int(cfg.get("seed", 17)) + step + 100000,
-                max_examples=final_eval_max_examples,
-                max_batches=final_eval_max_batches,
-                feature_dims=dims,
-            )
-    else:
-        test_metrics = evaluate_geometry(
-            train_model,
-            final_eval_loader,
-            device,
-            loss_cfg,
-            distributed=distributed,
-            distance_scale=distance_scale,
-            teacher_force_bonds=geometry_teacher_force_bonds,
-            infer_ddim_steps=int(train_cfg.get("product_inference_ddim_steps", 0)),
-            infer_seed=int(cfg.get("seed", 17)) + step,
-            infer_max_examples=int(train_cfg.get("product_inference_max_examples", 0)),
-            max_product_distance_A=max_product_distance_A,
-            feature_dims=dims,
-        )
+    set_product_smiles_copy_step(train_model, int(step))
+    test_metrics = evaluate_smiles(
+        train_model,
+        final_eval_loader,
+        device,
+        loss_cfg,
+        distributed=distributed,
+        product_cfg=final_product_cfg,
+        model_cfg=model_cfg,
+        max_examples=final_eval_max_examples,
+        max_batches=final_eval_max_batches,
+        feature_dims=dims,
+    )
     extra_final_loaders = {"val": extra_val_loaders, "test": extra_test_loaders}.get(final_eval_split, [])
     if extra_final_loaders and bool(train_cfg.get("eval_extra_datasets", True)):
         extra_final_max_examples = int(train_cfg.get("extra_final_eval_max_examples", final_eval_max_examples) or 0)
         extra_final_max_batches = int(train_cfg.get("extra_final_eval_max_batches", final_eval_max_batches) or 0)
         for extra_name, extra_loader in extra_final_loaders:
             safe_name = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in str(extra_name))
-            if task == "ar_edits":
-                extra_metrics = evaluate_ar(
-                    train_model,
-                    extra_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    product_cfg=product_cfg,
-                    model_cfg=model_cfg,
-                    max_examples=extra_final_max_examples,
-                    max_batches=extra_final_max_batches,
-                    feature_dims=dims,
-                )
-            elif task == "smiles_ar":
-                set_product_smiles_copy_step(train_model, int(step))
-                extra_metrics = evaluate_smiles(
-                    train_model,
-                    extra_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    product_cfg=product_cfg,
-                    model_cfg=model_cfg,
-                    max_examples=extra_final_max_examples,
-                    max_batches=extra_final_max_batches,
-                    feature_dims=dims,
-                )
-            elif task == "set_edits":
-                extra_metrics = evaluate_set_edits(
-                    train_model,
-                    extra_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    product_cfg=product_cfg,
-                    model_cfg=model_cfg,
-                    max_examples=extra_final_max_examples,
-                    max_batches=extra_final_max_batches,
-                    feature_dims=dims,
-                )
-            elif task in {"bond", "categorical_bond_diffusion"}:
-                extra_eval_mode = None
-                if task == "categorical_bond_diffusion":
-                    extra_eval_mode = str(train_cfg.get("extra_eval_mode", "reactant_start") or "reactant_start")
-                extra_metrics = evaluate(
-                    train_model,
-                    extra_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    task=task,
-                    product_cfg=product_cfg,
-                    seed=int(cfg.get("seed", 17)) + step + 200000,
-                    eval_mode=extra_eval_mode,
-                    max_examples=extra_final_max_examples,
-                    max_batches=extra_final_max_batches,
-                    feature_dims=dims,
-                )
-            else:
-                extra_metrics = evaluate_geometry(
-                    train_model,
-                    extra_loader,
-                    device,
-                    loss_cfg,
-                    distributed=distributed,
-                    distance_scale=distance_scale,
-                    teacher_force_bonds=geometry_teacher_force_bonds,
-                    infer_ddim_steps=int(train_cfg.get("product_inference_ddim_steps", 0)),
-                    infer_seed=int(cfg.get("seed", 17)) + step + 200000,
-                    infer_max_examples=extra_final_max_examples,
-                    max_product_distance_A=max_product_distance_A,
-                    feature_dims=dims,
-                )
+            set_product_smiles_copy_step(train_model, int(step))
+            extra_metrics = evaluate_smiles(
+                train_model,
+                extra_loader,
+                device,
+                loss_cfg,
+                distributed=distributed,
+                product_cfg=product_cfg,
+                model_cfg=model_cfg,
+                max_examples=extra_final_max_examples,
+                max_batches=extra_final_max_batches,
+                feature_dims=dims,
+            )
             test_metrics.update({f"extra/{safe_name}/{key}": value for key, value in extra_metrics.items()})
     if rank == 0:
         row = {

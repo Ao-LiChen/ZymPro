@@ -292,14 +292,7 @@ def score_ts_candidate_set(
         raise ValueError(f"expected [K,B,N,N] candidate distances, got {tuple(candidate_distances.shape)}")
     base = model.module if hasattr(model, "module") else model
     base.eval()
-    if bool(getattr(base, "use_ts_flow_matching", False)):
-        raise ValueError(
-            "score_ts_candidate_set implements DDPM repeated-noising confidence only; "
-            "it must not be used to score Conditional Flow Matching candidates"
-        )
     use_rmcd = bool(getattr(base, "use_reaction_mode_diffusion", False))
-    if use_rmcd and bool(getattr(base, "use_zero_gap_ts_process", False)):
-        raise ValueError("RMCD candidate confidence requires the standard Gaussian DDPM process")
     if use_rmcd:
         condition = _rmcd_candidate_condition(batch)
         device = condition["D_R"].device
