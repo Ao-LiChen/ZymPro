@@ -2,6 +2,8 @@
 
 **Transition-Aware Generative Modeling of Enzymatic Reaction Processes**
 
+Accepted at **ICLR 2027** · [BibTeX](#citation)
+
 ZymPro generates enzyme-conditioned transition states for product generation
 and uses TS-supervised representations for enzyme compatibility ranking.
 
@@ -75,6 +77,19 @@ configs to that directory. Optional product pretraining uses
 `python code/train_product.py --config configs/product_pretrain.yaml`.
 For multi-GPU TS or product training, replace `python` with
 `torchrun --standalone --nproc_per_node=8` and omit `--device`.
+
+## Citation
+
+If you use ZymPro in your research, please cite our paper.
+
+```bibtex
+@inproceedings{li2027zympro,
+  title     = {{ZymPro}: Transition-Aware Generative Modeling of Enzymatic Reaction Processes},
+  author    = {Li, Chenao and Zhang, Xubo and Guo, Yaochi and Yan, Yuliang and Yan, Shuo and Dai, Enyan},
+  booktitle = {International Conference on Learning Representations},
+  year      = {2027}
+}
+```
 
 ## Acknowledgements
 
